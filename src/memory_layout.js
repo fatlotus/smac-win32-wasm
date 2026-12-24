@@ -86,6 +86,11 @@ export const STACK_INIT_ESP = 0x003FF000;
 // Default Win32 image base
 export const DEFAULT_IMAGE_BASE = 0x00400000;
 
+// Dedicated block directory pool for precompiled AOT WASM region bundles
+// (sits safely between SMAC image end ~0x00A10000 and HEAP_BASE 0x02000000)
+export const PRECOMPILED_DIR_ADDR = 0x01000000;
+export const PRECOMPILED_DIR_END = 0x01F00000;
+
 // Dynamic guest heap (above SMAC image 0x00400000..0x00A10000)
 export const HEAP_BASE = 0x02000000;
 

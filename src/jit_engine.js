@@ -9,26 +9,37 @@ import {
   THUNK_BASE,
   THUNK_END,
 } from './memory_layout.js';
+import { parsePrecompiledBundle } from './aot_bundle.js';
 import { compileCFGToWasm } from './wasm_codegen.js';
 import { execX87 } from './x87_fpu.js';
 import { decodeInstruction, recoverCFG } from './x86_decoder.js';
 import { execOneInstruction } from './x86_interp.js';
 
 /**
- * Demand-driven WASM region JIT + `_SELFMOD` interpreter engine.
- * Compiles contiguous basic-block regions on first entry using the shared linear memory
- * and dispatches writable executable sections (e.g. `_SELFMOD`) through `execOneInstruction`.
+ * Demand-driven WASM region JIT + precompiled SWPK loader + `_SELFMOD` interpreter engine.
  */
 export class WasmJitEngine {
-  constructor({ pe, memory, runtime, maxRegionBlocks = 192 }) {
+  constructor({ pe, memory, runtime, maxRegionBlocks = 192, hooks = null, hookVas = null }) {
     this.pe = pe;
     this.memory = memory;
     this.runtime = runtime;
     this.maxRegionBlocks = maxRegionBlocks;
 
+    this.hooks = new Map();
+    if (hooks instanceof Map) {
+      for (const [va, fn] of hooks.entries()) this.hooks.set(va >>> 0, fn);
+    } else if (hooks && typeof hooks === 'object') {
+      for (const [va, fn] of Object.entries(hooks)) this.hooks.set(Number(va) >>> 0, fn);
+    }
+    this.hookVas = new Set(this.hooks.keys());
+    if (hookVas) {
+      for (const va of hookVas) this.hookVas.add(va >>> 0);
+    }
+
     this.dirCursor = BLOCK_DIR_ADDR;
     this.blockToRegion = new Map();
     this.regions = [];
+    this.precompiledRegions = [];
     this.execSections = pe.sections
       .filter((s) => s.isExecutable && Math.max(s.virtualSize, s.rawSize) > 0)
       .map((s) => ({
@@ -49,6 +60,10 @@ export class WasmJitEngine {
       compiledBlocks: 0,
       compiledInsns: 0,
       wasmBytesTotal: 0,
+      precompiledRegionsLoaded: 0,
+      precompiledHits: 0,
+      precompiledInstantiations: 0,
+      hookCalls: 0,
       selfModSteps: 0,
       x87Calls: 0,
       interpCalls: 0,
@@ -77,6 +92,12 @@ export class WasmJitEngine {
     };
   }
 
+  registerHook(va, fn) {
+    const v = va >>> 0;
+    this.hooks.set(v, fn);
+    this.hookVas.add(v);
+  }
+
   isExecutableVa(va) {
     const v = va >>> 0;
     for (const s of this.execSections) {
@@ -103,6 +124,39 @@ export class WasmJitEngine {
     return this.runtime.alloc(aligned, 16) >>> 0;
   }
 
+  /**
+   * Load a binary SWPK v1 precompiled WASM region bundle.
+   * Regions are instantiated lazily on first execution to keep startup fast and memory low.
+   */
+  loadPrecompiledBundle(bundleBytes) {
+    const parsed = parsePrecompiledBundle(bundleBytes);
+    for (const r of parsed.regions) {
+      const region = {
+        id: this.regions.length,
+        entryVa: r.entryVa >>> 0,
+        blockDirAddr: r.blockDirAddr >>> 0,
+        blockCount: r.blockCount >>> 0,
+        insnCount: r.insnCount >>> 0,
+        wasmSizeBytes: r.wasmBytes.length,
+        wasmBytes: r.wasmBytes,
+        blockStartVas: r.blockStartVas,
+        instance: null,
+        precompiled: true,
+      };
+      this.regions.push(region);
+      this.precompiledRegions.push(region);
+      for (let i = 0; i < r.blockStartVas.length; i++) {
+        const startVa = r.blockStartVas[i] >>> 0;
+        if (!this.hookVas.has(startVa) && !this.blockToRegion.has(startVa)) {
+          this.blockToRegion.set(startVa, region);
+        }
+      }
+      this.stats.precompiledRegionsLoaded++;
+      this.stats.wasmBytesTotal += r.wasmBytes.length;
+    }
+    return parsed;
+  }
+
   compileRegion(entryVa) {
     const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
     const u8 = new Uint8Array(this.memory.buffer);
@@ -111,6 +165,7 @@ export class WasmJitEngine {
       maxBlocks: this.maxRegionBlocks,
       skipCallbackScan: true,
       excludeWritable: true,
+      hookVas: this.hookVas,
     });
     if (!cfg.blocks.length) return null;
 
@@ -138,11 +193,12 @@ export class WasmJitEngine {
       insnCount: cfg.insnCount,
       wasmSizeBytes: compiled.wasmBytes.length,
       instance,
+      precompiled: false,
     };
     this.regions.push(region);
     for (const blk of cfg.blocks) {
       const startVa = blk.startVa >>> 0;
-      if (!this.blockToRegion.has(startVa)) {
+      if (!this.hookVas.has(startVa) && !this.blockToRegion.has(startVa)) {
         this.blockToRegion.set(startVa, region);
       }
     }
@@ -180,6 +236,21 @@ export class WasmJitEngine {
         return CPU_STATUS.HALTED;
       }
 
+      // Guest function hooks (e.g. SMAC PlayMovie @ 0x00407080)
+      const hookFn = this.hooks.get(eip);
+      if (hookFn) {
+        this.stats.hookCalls++;
+        status = hookFn(this.runtime, this);
+        dv = new DataView(this.memory.buffer);
+        if (status === undefined || status === null) {
+          status = dv.getUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, true);
+        } else {
+          dv.setUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, status, true);
+        }
+        budget--;
+        continue;
+      }
+
       // Win32 / COM thunk space
       if (eip >= THUNK_BASE && eip < THUNK_END) {
         status = this.runtime.dispatchThunk(eip);
@@ -198,14 +269,14 @@ export class WasmJitEngine {
           this.stats.selfModSteps++;
           budget--;
           status = dv.getUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, true);
-          if (cur === CALLBACK_RET_VA || cur === ENTRY_RET_VA || (cur >= THUNK_BASE && cur < THUNK_END)) {
+          if (cur === CALLBACK_RET_VA || cur === ENTRY_RET_VA || this.hooks.has(cur) || (cur >= THUNK_BASE && cur < THUNK_END)) {
             break;
           }
         }
         continue;
       }
 
-      // Existing compiled WASM region?
+      // Existing precompiled or JITted WASM region?
       let region = this.blockToRegion.get(eip);
       if (!region) {
         if (!this.isExecutableVa(eip)) {
@@ -216,13 +287,35 @@ export class WasmJitEngine {
         region = this.compileRegion(eip);
         dv = new DataView(this.memory.buffer);
         if (!region) {
-          // Single-step interpreter fallback if region compilation failed
           execOneInstruction(this.memory, eip, this.pe.importsByIatVa);
           dv = new DataView(this.memory.buffer);
           budget--;
           status = dv.getUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, true);
           continue;
         }
+      } else if (region.precompiled) {
+        if (!region.instance) {
+          try {
+            const mod = new WebAssembly.Module(region.wasmBytes);
+            region.instance = new WebAssembly.Instance(mod, this.wasmImports);
+            this.stats.precompiledInstantiations++;
+          } catch (err) {
+            this.stats.compileErrors++;
+            if (this.runtime.onDebugPrint) {
+              this.runtime.onDebugPrint(`[AOT] instantiate failed @ 0x${(region.entryVa >>> 0).toString(16)}: ${err.message}`);
+            }
+            region = this.compileRegion(eip);
+            dv = new DataView(this.memory.buffer);
+            if (!region) {
+              execOneInstruction(this.memory, eip, this.pe.importsByIatVa);
+              dv = new DataView(this.memory.buffer);
+              budget--;
+              status = dv.getUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, true);
+              continue;
+            }
+          }
+        }
+        this.stats.precompiledHits++;
       }
 
       this.stats.regionDispatches++;
@@ -235,8 +328,7 @@ export class WasmJitEngine {
 
       if (status === CPU_STATUS.UNMAPPED_EIP) {
         const nextEip = dv.getUint32(CPU_STATE_ADDR + CPU_OFF.EIP, true);
-        if (this.isExecutableVa(nextEip) || nextEip === CALLBACK_RET_VA || nextEip === ENTRY_RET_VA || (nextEip >= THUNK_BASE && nextEip < THUNK_END)) {
-          // Cross-region transfer: clear fault and keep dispatching!
+        if (this.isExecutableVa(nextEip) || this.hooks.has(nextEip) || nextEip === CALLBACK_RET_VA || nextEip === ENTRY_RET_VA || (nextEip >= THUNK_BASE && nextEip < THUNK_END)) {
           status = CPU_STATUS.RUNNING;
           dv.setUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, CPU_STATUS.RUNNING, true);
         } else {
@@ -252,11 +344,28 @@ export class WasmJitEngine {
     this.dirCursor = BLOCK_DIR_ADDR;
     this.blockToRegion.clear();
     this.regions = [];
+    let precompiledWasmBytes = 0;
+    for (const r of this.precompiledRegions) {
+      r.instance = null;
+      r.id = this.regions.length;
+      this.regions.push(r);
+      precompiledWasmBytes += r.wasmSizeBytes;
+      for (let i = 0; i < r.blockStartVas.length; i++) {
+        const startVa = r.blockStartVas[i] >>> 0;
+        if (!this.hookVas.has(startVa) && !this.blockToRegion.has(startVa)) {
+          this.blockToRegion.set(startVa, r);
+        }
+      }
+    }
     this.stats = {
       compiledRegions: 0,
       compiledBlocks: 0,
       compiledInsns: 0,
-      wasmBytesTotal: 0,
+      wasmBytesTotal: precompiledWasmBytes,
+      precompiledRegionsLoaded: this.precompiledRegions.length,
+      precompiledHits: 0,
+      precompiledInstantiations: 0,
+      hookCalls: 0,
       selfModSteps: 0,
       x87Calls: 0,
       interpCalls: 0,

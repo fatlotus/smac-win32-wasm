@@ -747,6 +747,9 @@ export function recoverCFG(pe, mem, options = {}) {
   const maxBlockInsns = options.maxBlockInsns ?? 256;
   const skipCallbackScan = Boolean(options.skipCallbackScan);
   const excludeWritable = options.excludeWritable !== false;
+  const hookVas = options.hookVas
+    ? (options.hookVas instanceof Set ? options.hookVas : new Set([...options.hookVas].map((v) => v >>> 0)))
+    : null;
 
   const execRanges = pe.sections
     .filter((s) => s.isExecutable && (!excludeWritable || !s.isWritable) && s.virtualSize > 0)
@@ -755,7 +758,11 @@ export function recoverCFG(pe, mem, options = {}) {
       end: (pe.imageBase + s.virtualAddress + Math.max(s.virtualSize, s.rawSize)) >>> 0,
     }));
 
-  const isInExec = (va) => execRanges.some((r) => va >= r.start && va < r.end);
+  const isInExec = (va) => {
+    const v = va >>> 0;
+    if (hookVas && hookVas.has(v)) return false;
+    return execRanges.some((r) => v >= r.start && v < r.end);
+  };
 
   const initialRoots = options.entryRoots && options.entryRoots.length > 0
     ? options.entryRoots.map((v) => v >>> 0)

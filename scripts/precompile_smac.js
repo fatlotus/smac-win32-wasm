@@ -1,0 +1,171 @@
+#!/usr/bin/env node
+import fs from 'node:fs';
+import path from 'node:path';
+import zlib from 'node:zlib';
+import {
+  buildPrecompiledBundles,
+  createSmacSession,
+  CPU_STATUS,
+  SMAC_PLAY_MOVIE_VA,
+} from '../src/index.js';
+
+const DEFAULT_GAME_DIR = "/home/antigravity/smac_data/game/Sid Meier's Alpha Centauri";
+const DEFAULT_OUT_DIR = '/tmp/smac_cf_stage/wasm';
+
+const args = Object.fromEntries(
+  process.argv.slice(2).map((a) => {
+    const m = a.match(/^--([^=]+)(?:=(.*))?$/);
+    return m ? [m[1], m[2] ?? '1'] : [a, '1'];
+  }),
+);
+
+const gameDir = path.resolve(args.src || DEFAULT_GAME_DIR);
+const outDir = path.resolve(args.out || DEFAULT_OUT_DIR);
+const maxPrologues = Number(args.maxPrologues || 2500);
+const maxTotalRawBytes = Number(args.maxTotalRawBytes || 48 * 1024 * 1024);
+
+function buildFsIndex(rootDir) {
+  const byRel = new Map();
+  const byBase = new Map();
+  const skip = new Set(['movies', 'fx', 'fx_old', 'voices', 'color blind palette', 'alternative art']);
+  const walk = (d, pref = '') => {
+    for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+      const full = path.join(d, e.name);
+      const rel = pref ? `${pref}/${e.name}` : e.name;
+      if (e.isDirectory()) {
+        if (skip.has(e.name.toLowerCase())) continue;
+        walk(full, rel);
+      } else {
+        byRel.set(rel.toLowerCase(), full);
+        if (!byBase.has(e.name.toLowerCase())) byBase.set(e.name.toLowerCase(), full);
+      }
+    }
+  };
+  walk(rootDir);
+  return { byRel, byBase };
+}
+
+async function collectHotSeeds(peBytes) {
+  const { byRel, byBase } = buildFsIndex(gameDir);
+  const session = await createSmacSession(peBytes, {
+    useJit: true,
+    onPlayMovie: () => {},
+    fsProvider: {
+      readFile(winPath) {
+        const cleaned = (winPath || '')
+          .replace(/\\/g, '/')
+          .replace(/^[A-Za-z]:\/*/, '')
+          .replace(/^smac\//i, '')
+          .replace(/^\.\//, '')
+          .toLowerCase();
+        const full = byRel.get(cleaned) || byBase.get(path.posix.basename(cleaned));
+        return full ? new Uint8Array(fs.readFileSync(full)) : null;
+      },
+      listFiles() {
+        return [...byRel.entries()].map(([rel, full]) => ({
+          path: rel,
+          name: path.basename(full),
+          size: fs.statSync(full).size,
+        }));
+      },
+    },
+    vfsFiles: {
+      'Alpha Centauri.ini': '[Alpha Centauri]\nDirectDraw=1\nds3d=0\neax=0\nVideo Mode=1024\nDisableOpeningMovie=0\n',
+    },
+  });
+
+  // Boot through Main Menu -> Quick Start -> Planetfall -> click OK / open map
+  const runSteps = (maxSteps, budget, stopPred) => {
+    for (let i = 0; i < maxSteps; i++) {
+      const st = session.runFrame(budget);
+      if (st === CPU_STATUS.HALTED || st === CPU_STATUS.UNMAPPED_EIP || st === CPU_STATUS.UNIMPLEMENTED_OP) break;
+      if (stopPred && stopPred()) break;
+    }
+  };
+
+  // Phase 1: Main Menu
+  runSteps(120, 8000000, () => session.runtime.frameCount >= 14);
+  runSteps(8, 2000000);
+
+  // Phase 2: Quick Start click
+  session.runtime.pushMouseMove(825, 355, 0);
+  runSteps(4, 2000000);
+  session.runtime.pushMouseButton(0, true, 825, 355);
+  runSteps(2, 2000000);
+  session.runtime.pushMouseButton(0, false, 825, 355);
+  runSteps(160, 8000000, () => session.runtime.frameCount >= 24);
+
+  // Phase 3: Dismiss PLANETFALL! / Base Name / Tour
+  session.runtime.pushKey(0x0D, true);
+  session.runtime.pushMessage(0x0102, 0x0D, 1);
+  session.runtime.pushKey(0x0D, false);
+  runSteps(100, 6000000, () => session.runtime.frameCount >= 40);
+
+  // Phase 4: Probe base click & drag
+  session.runtime.pushMouseMove(500, 333, 0);
+  session.runtime.pushMouseButton(0, true, 500, 333);
+  runSteps(4, 2000000);
+  session.runtime.pushMouseButton(0, false, 500, 333);
+  runSteps(30, 4000000);
+  session.runtime.pushKey(0x1B, true);
+  session.runtime.pushMessage(0x0102, 0x1B, 1);
+  session.runtime.pushKey(0x1B, false);
+  runSteps(20, 4000000);
+
+  const seedEntryVas = session.jitEngine.regions.map((r) => r.entryVa >>> 0);
+  console.log(`Captured ${seedEntryVas.length} hot entry VAs across ${session.runtime.frameCount} frames (hookCalls=${session.jitEngine.stats.hookCalls})`);
+  return seedEntryVas;
+}
+
+async function main() {
+  const exePath = path.join(gameDir, 'terran.exe');
+  if (!fs.existsSync(exePath)) {
+    throw new Error(`terran.exe not found at ${exePath}`);
+  }
+  const peBytes = new Uint8Array(fs.readFileSync(exePath));
+  const seedEntryVas = await collectHotSeeds(peBytes);
+
+  console.log('Building precompiled SWPK shards...');
+  const { shards, stats } = await buildPrecompiledBundles(peBytes, {
+    seedEntryVas,
+    hookVas: new Set([SMAC_PLAY_MOVIE_VA]),
+    maxRegionBlocks: 192,
+    maxRawShardBytes: 12 * 1024 * 1024,
+    maxTotalRawBytes,
+    sweepPrologues: true,
+    maxPrologues,
+    validate: false,
+  });
+
+  fs.rmSync(outDir, { recursive: true, force: true });
+  fs.mkdirSync(outDir, { recursive: true });
+
+  const manifestBundles = [];
+  for (let i = 0; i < shards.length; i++) {
+    const raw = shards[i];
+    const gz = zlib.gzipSync(raw, { level: 9 });
+    const file = `bundle_${i}.swpk.gz`;
+    fs.writeFileSync(path.join(outDir, file), gz);
+    manifestBundles.push({ file, size: gz.length, rawSize: raw.length });
+    console.log(`  wrote ${file}: ${(gz.length / 1e6).toFixed(2)} MB gz (${(raw.length / 1e6).toFixed(2)} MB raw)`);
+  }
+
+  const manifest = {
+    version: 1,
+    peSha256: stats.peSha256Hex,
+    regionCount: stats.regionCount,
+    blockCount: stats.blockCount,
+    insnCount: stats.insnCount,
+    totalRawBytes: stats.totalRawBytes,
+    totalGzBytes: manifestBundles.reduce((s, b) => s + b.size, 0),
+    dirCursorEnd: stats.dirCursorEnd,
+    bundles: manifestBundles,
+  };
+  fs.writeFileSync(path.join(outDir, 'wasm_manifest.json'), JSON.stringify(manifest, null, 2));
+  console.log(`Done: ${stats.regionCount} regions, ${stats.blockCount} blocks, ${(manifest.totalGzBytes / 1e6).toFixed(2)} MB total gz -> ${outDir}`);
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
