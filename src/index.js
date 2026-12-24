@@ -14,6 +14,12 @@ import { execX87, initFpu } from './x87_fpu.js';
 import { execOneInstruction } from './x86_interp.js';
 import { decodeInstruction, recoverCFG } from './x86_decoder.js';
 import { WasmJitEngine } from './jit_engine.js';
+import {
+  createPlayMovieHook,
+  matchesSmacPlayMovieSignature,
+  SMAC_MOVIE_SENTINEL_FILES,
+  SMAC_PLAY_MOVIE_VA,
+} from './cinematics.js';
 
 export * from './memory_layout.js';
 export * from './pe32.js';
@@ -22,6 +28,9 @@ export * from './x87_fpu.js';
 export * from './x86_interp.js';
 export * from './gdi_font.js';
 export * from './jit_engine.js';
+export * from './aot_bundle.js';
+export * from './save_storage.js';
+export * from './cinematics.js';
 export * from './wasm_binary.js';
 export * from './wasm_codegen.js';
 export * from './win32_runtime.js';
@@ -90,6 +99,8 @@ export async function createSmacSession(peBytes, options = {}) {
       if (options.onPresent) options.onPresent(frame, runtime.u8);
     },
     onDebugPrint: options.onDebugPrint,
+    onVfsWrite: options.onVfsWrite,
+    onVfsDelete: options.onVfsDelete,
   });
 
   if (options.vfsFiles) {
@@ -103,12 +114,39 @@ export async function createSmacSession(peBytes, options = {}) {
   let jitEngine = null;
 
   if (useJit) {
+    const hooks = new Map();
+    if (options.hooks instanceof Map) {
+      for (const [va, fn] of options.hooks.entries()) hooks.set(va >>> 0, fn);
+    } else if (options.hooks && typeof options.hooks === 'object') {
+      for (const [va, fn] of Object.entries(options.hooks)) hooks.set(Number(va) >>> 0, fn);
+    }
+
+    // Install SMAC PlayMovie hook when caller supplies onPlayMovie and signature matches retail terran.exe
+    if (typeof options.onPlayMovie === 'function') {
+      const probeMem = new Uint8Array(transpiled.pe.imageBase + transpiled.pe.sizeOfImage + 0x10000);
+      mapPE32IntoMemory(transpiled.pe, probeMem);
+      if (matchesSmacPlayMovieSignature(transpiled.pe, probeMem)) {
+        hooks.set(SMAC_PLAY_MOVIE_VA, createPlayMovieHook(options.onPlayMovie));
+        for (const sentinel of SMAC_MOVIE_SENTINEL_FILES) {
+          if (!runtime.vfs.has(runtime.normalizeVfsName(sentinel))) {
+            runtime.setVfsFile(sentinel, new Uint8Array([1]));
+          }
+        }
+      }
+    }
+
     jitEngine = new WasmJitEngine({
       pe: transpiled.pe,
       memory,
       runtime,
       maxRegionBlocks: options.maxRegionBlocks || 192,
+      hooks,
     });
+    if (Array.isArray(options.precompiledBundles)) {
+      for (const bundle of options.precompiledBundles) {
+        if (bundle && bundle.length) jitEngine.loadPrecompiledBundle(bundle);
+      }
+    }
     runtime.attachExecutionEngine(jitEngine);
   } else {
     const wasmModule = await WebAssembly.compile(transpiled.wasmBytes);
