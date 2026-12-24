@@ -308,7 +308,7 @@ export const WIN32_API_CATALOG = {
     KillTimer: 'implemented',
     MessageBoxA: 'implemented',
     MessageBeep: 'stubbed',
-    DlgDirListA: 'stubbed',
+    DlgDirListA: 'implemented',
     FillRect: 'implemented',
     AdjustWindowRectEx: 'implemented',
     SetForegroundWindow: 'implemented',

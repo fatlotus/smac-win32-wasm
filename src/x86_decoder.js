@@ -609,11 +609,12 @@ export function decodeInstruction(mem, va, importsByIatVa = null) {
       return mk(`set${CC_NAMES[cc]}`, [d.rmOp], { cc });
     }
 
-    // 0F A3: BT r/m, r
-    if (op2 === 0xA3) {
+    // 0F A3 / AB / B3 / BB: BT / BTS / BTR / BTC r/m, r
+    if (op2 === 0xA3 || op2 === 0xAB || op2 === 0xB3 || op2 === 0xBB) {
+      const bops = { 0xA3: 'bt', 0xAB: 'bts', 0xB3: 'btr', 0xBB: 'btc' };
       const d = decodeModRM(mem, cur, wordSize, fsOverride);
       cur = d.next;
-      return mk('bt', [d.rmOp, { kind: 'reg', reg: d.reg, size: wordSize }]);
+      return mk(bops[op2], [d.rmOp, { kind: 'reg', reg: d.reg, size: wordSize }]);
     }
 
     // 0F AF: IMUL r32, r/m32
@@ -635,7 +636,7 @@ export function decodeInstruction(mem, va, importsByIatVa = null) {
     if (op2 === 0xBA) {
       const d = decodeModRM(mem, cur, wordSize, fsOverride);
       cur = d.next;
-      const imm = mem[cur++] & 31;
+      const imm = mem[cur++] & (wordSize - 1);
       const bops = { 4: 'bt', 5: 'bts', 6: 'btr', 7: 'btc' };
       if (bops[d.reg]) {
         return mk(bops[d.reg], [d.rmOp, { kind: 'imm', val: imm, size: 8 }]);

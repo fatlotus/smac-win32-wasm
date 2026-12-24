@@ -1580,21 +1580,49 @@ export function compileCFGToWasm(cfg, options = {}) {
           emitWriteOpFromTmp(ops[0], L_TMP0);
           e.end();
         } else if (op === 'BT' || op === 'BTS' || op === 'BTR' || op === 'BTC') {
-          emitReadOp(ops[0]);
-          e.lset(L_TMP0);
-          emitReadOp(ops[1]);
-          e.i32(31).op(OP.i32_and).lset(L_TMP1);
-          // CF = (val >> bit) & 1
-          e.lget(L_EFLAGS).i32(~1).op(OP.i32_and)
-            .lget(L_TMP0).lget(L_TMP1).op(OP.i32_shr_u).i32(1).op(OP.i32_and)
-            .op(OP.i32_or).lset(L_EFLAGS);
-          if (op !== 'BT') {
-            e.i32(1).lget(L_TMP1).op(OP.i32_shl).lset(L_TMP2);
-            if (op === 'BTS') e.lget(L_TMP0).lget(L_TMP2).op(OP.i32_or);
-            else if (op === 'BTR') e.lget(L_TMP0).lget(L_TMP2).i32(-1).op(OP.i32_xor).op(OP.i32_and);
-            else e.lget(L_TMP0).lget(L_TMP2).op(OP.i32_xor);
+          const is16 = ops[0].size === 16;
+          const bitMask = is16 ? 15 : 31;
+          if (ops[0].kind === 'mem' && ops[1].kind === 'reg') {
+            emitReadOp(ops[1]);
+            if (is16) {
+              e.i32(16).op(OP.i32_shl).i32(16).op(OP.i32_shr_s);
+            }
+            e.ltee(L_TMP2);
+            e.i32(bitMask).op(OP.i32_and).lset(L_TMP1);
+            emitCalcAddr(ops[0]);
+            e.lget(L_TMP2).i32(is16 ? 4 : 5).op(OP.i32_shr_s)
+              .i32(is16 ? 1 : 2).op(OP.i32_shl)
+              .op(OP.i32_add).ltee(L_ADDR);
+            e.call(is16 ? fnSafeLoad16 : fnSafeLoad32).lset(L_TMP0);
+            // CF = (val >> bit) & 1
+            e.lget(L_EFLAGS).i32(~1).op(OP.i32_and)
+              .lget(L_TMP0).lget(L_TMP1).op(OP.i32_shr_u).i32(1).op(OP.i32_and)
+              .op(OP.i32_or).lset(L_EFLAGS);
+            if (op !== 'BT') {
+              e.i32(1).lget(L_TMP1).op(OP.i32_shl).lset(L_TMP2);
+              if (op === 'BTS') e.lget(L_TMP0).lget(L_TMP2).op(OP.i32_or);
+              else if (op === 'BTR') e.lget(L_TMP0).lget(L_TMP2).i32(-1).op(OP.i32_xor).op(OP.i32_and);
+              else e.lget(L_TMP0).lget(L_TMP2).op(OP.i32_xor);
+              e.lset(L_TMP0);
+              e.lget(L_ADDR).lget(L_TMP0).call(is16 ? fnSafeStore16 : fnSafeStore32);
+            }
+          } else {
+            emitReadOp(ops[0]);
             e.lset(L_TMP0);
-            emitWriteOpFromTmp(ops[0], L_TMP0);
+            emitReadOp(ops[1]);
+            e.i32(bitMask).op(OP.i32_and).lset(L_TMP1);
+            // CF = (val >> bit) & 1
+            e.lget(L_EFLAGS).i32(~1).op(OP.i32_and)
+              .lget(L_TMP0).lget(L_TMP1).op(OP.i32_shr_u).i32(1).op(OP.i32_and)
+              .op(OP.i32_or).lset(L_EFLAGS);
+            if (op !== 'BT') {
+              e.i32(1).lget(L_TMP1).op(OP.i32_shl).lset(L_TMP2);
+              if (op === 'BTS') e.lget(L_TMP0).lget(L_TMP2).op(OP.i32_or);
+              else if (op === 'BTR') e.lget(L_TMP0).lget(L_TMP2).i32(-1).op(OP.i32_xor).op(OP.i32_and);
+              else e.lget(L_TMP0).lget(L_TMP2).op(OP.i32_xor);
+              e.lset(L_TMP0);
+              emitWriteOpFromTmp(ops[0], L_TMP0);
+            }
           }
         } else if (op === 'BSF' || op === 'BSR') {
           emitReadOp(ops[1]);

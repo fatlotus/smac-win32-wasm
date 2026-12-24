@@ -476,12 +476,27 @@ export function execOneInstruction(memory, va, importsByIatVa = null, cache = nu
     case 'BTS':
     case 'BTR':
     case 'BTC': {
-      const v = readOp(dv, ops[0]);
-      const bit = readOp(dv, ops[1]) & 31;
-      ef = (ef & ~1) | ((v >>> bit) & 1);
-      if (op === 'BTS') writeOp(dv, ops[0], v | (1 << bit));
-      else if (op === 'BTR') writeOp(dv, ops[0], v & ~(1 << bit));
-      else if (op === 'BTC') writeOp(dv, ops[0], v ^ (1 << bit));
+      const is16 = ops[0].size === 16;
+      const bitMask = is16 ? 15 : 31;
+      if (ops[0].kind === 'mem' && ops[1].kind === 'reg') {
+        const rawIdx = readOp(dv, ops[1]);
+        const idx = is16 ? ((rawIdx << 16) >> 16) : (rawIdx | 0);
+        const bit = idx & bitMask;
+        const byteOff = (idx >> (is16 ? 4 : 5)) << (is16 ? 1 : 2);
+        const addr = (calcAddr(dv, ops[0]) + byteOff) >>> 0;
+        const v = safeLoad(dv, addr, ops[0].size);
+        ef = (ef & ~1) | ((v >>> bit) & 1);
+        if (op === 'BTS') safeStore(dv, addr, ops[0].size, v | (1 << bit));
+        else if (op === 'BTR') safeStore(dv, addr, ops[0].size, v & ~(1 << bit));
+        else if (op === 'BTC') safeStore(dv, addr, ops[0].size, v ^ (1 << bit));
+      } else {
+        const v = readOp(dv, ops[0]);
+        const bit = readOp(dv, ops[1]) & bitMask;
+        ef = (ef & ~1) | ((v >>> bit) & 1);
+        if (op === 'BTS') writeOp(dv, ops[0], v | (1 << bit));
+        else if (op === 'BTR') writeOp(dv, ops[0], v & ~(1 << bit));
+        else if (op === 'BTC') writeOp(dv, ops[0], v ^ (1 << bit));
+      }
       break;
     }
     case 'JMP':

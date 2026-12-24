@@ -1656,3 +1656,288 @@ test('WasmJitEngine coalesces hot cross-region edges into super-region and preco
   assert.ok(jit2.precompiledRegions[0].module instanceof WebAssembly.Module);
   assert.equal(jit2.precompiledRegions[0].wasmBytes, null);
 });
+
+test('Win32Runtime tracks currentDir, rejects filenames in SetCurrentDirectoryA, and supports CreateDirectoryA', () => {
+  const fakePe = {
+    imageBase: 0x400000,
+    sizeOfImage: 0x10000,
+    imports: [
+      { dll: 'KERNEL32.dll', canonicalDll: 'KERNEL32.dll', name: 'GetCurrentDirectoryA', canonicalName: 'GetCurrentDirectoryA', thunkVa: 0x00010000 },
+      { dll: 'KERNEL32.dll', canonicalDll: 'KERNEL32.dll', name: 'SetCurrentDirectoryA', canonicalName: 'SetCurrentDirectoryA', thunkVa: 0x00010004 },
+      { dll: 'KERNEL32.dll', canonicalDll: 'KERNEL32.dll', name: 'CreateDirectoryA', canonicalName: 'CreateDirectoryA', thunkVa: 0x00010008 },
+    ],
+  };
+  const memory = new WebAssembly.Memory({ initial: 1024, maximum: 1024 });
+  const rt = new Win32Runtime({ memory, pe: fakePe });
+  const callStd = (thunk, args) => {
+    const esp = 0x003F0000;
+    rt.dv.setUint32(esp, 0x00401000, true);
+    args.forEach((a, idx) => rt.dv.setUint32(esp + 4 + idx * 4, a >>> 0, true));
+    rt.setReg(CPU_OFF.ESP, esp);
+    rt.dispatchThunk(thunk);
+    return rt.getReg(CPU_OFF.EAX);
+  };
+  const buf = rt.alloc(260, 4);
+  const getCwd = () => {
+    callStd(0x00010000, [260, buf]);
+    return rt.readCString(buf, 260);
+  };
+
+  assert.equal(getCwd(), 'C:\\SMAC');
+  assert.equal(callStd(0x00010004, [rt.allocCString('saves')]), 1);
+  assert.equal(getCwd(), 'C:\\SMAC\\saves');
+
+  // Filename must NOT be treated as a directory (core Save Game bug!)
+  assert.equal(callStd(0x00010004, [rt.allocCString('Deirdre of the Gaians, 2101.SAV')]), 0);
+  assert.equal(rt.lastError, 3);
+  assert.equal(getCwd(), 'C:\\SMAC\\saves');
+
+  // Navigate into auto and back out with ..
+  assert.equal(callStd(0x00010004, [rt.allocCString('auto')]), 1);
+  assert.equal(getCwd(), 'C:\\SMAC\\saves\\auto');
+  assert.equal(callStd(0x00010004, [rt.allocCString('..')]), 1);
+  assert.equal(getCwd(), 'C:\\SMAC\\saves');
+
+  // CreateDirectoryA registers relative subdirectory
+  assert.equal(callStd(0x00010008, [rt.allocCString('custom'), 0]), 1);
+  assert.equal(callStd(0x00010004, [rt.allocCString('custom')]), 1);
+  assert.equal(getCwd(), 'C:\\SMAC\\saves\\custom');
+});
+
+test('Win32Runtime supports hidden LISTBOX, DlgDirListA, FindFirstFileA dirs, and relative saves', () => {
+  const backing = new Map();
+  const mockStorage = {
+    getItem: (k) => (backing.has(k) ? backing.get(k) : null),
+    setItem: (k, v) => backing.set(k, String(v)),
+    removeItem: (k) => backing.delete(k),
+  };
+  const store = createLocalStorageSaveStore(mockStorage);
+  const fakePe = {
+    imageBase: 0x400000,
+    sizeOfImage: 0x10000,
+    imports: [
+      { dll: 'USER32.dll', canonicalDll: 'USER32.dll', name: 'CreateWindowExA', canonicalName: 'CreateWindowExA', thunkVa: 0x00010000 },
+      { dll: 'USER32.dll', canonicalDll: 'USER32.dll', name: 'DlgDirListA', canonicalName: 'DlgDirListA', thunkVa: 0x00010004 },
+      { dll: 'USER32.dll', canonicalDll: 'USER32.dll', name: 'SendMessageA', canonicalName: 'SendMessageA', thunkVa: 0x00010008 },
+      { dll: 'KERNEL32.dll', canonicalDll: 'KERNEL32.dll', name: 'SetCurrentDirectoryA', canonicalName: 'SetCurrentDirectoryA', thunkVa: 0x0001000C },
+      { dll: 'KERNEL32.dll', canonicalDll: 'KERNEL32.dll', name: 'FindFirstFileA', canonicalName: 'FindFirstFileA', thunkVa: 0x00010010 },
+      { dll: 'KERNEL32.dll', canonicalDll: 'KERNEL32.dll', name: 'CreateFileA', canonicalName: 'CreateFileA', thunkVa: 0x00010014 },
+      { dll: 'KERNEL32.dll', canonicalDll: 'KERNEL32.dll', name: 'WriteFile', canonicalName: 'WriteFile', thunkVa: 0x00010018 },
+      { dll: 'KERNEL32.dll', canonicalDll: 'KERNEL32.dll', name: 'CloseHandle', canonicalName: 'CloseHandle', thunkVa: 0x0001001C },
+    ],
+  };
+  const memory = new WebAssembly.Memory({ initial: 1024, maximum: 1024 });
+  const rt = new Win32Runtime({
+    memory,
+    pe: fakePe,
+    onVfsWrite: (rel, bytes) => store.saveFile(rel, bytes),
+    onVfsDelete: (rel) => store.deleteFile(rel),
+  });
+  const callStd = (thunk, args) => {
+    const esp = 0x003F0000;
+    rt.dv.setUint32(esp, 0x00401000, true);
+    args.forEach((a, idx) => rt.dv.setUint32(esp + 4 + idx * 4, a >>> 0, true));
+    rt.setReg(CPU_OFF.ESP, esp);
+    rt.dispatchThunk(thunk);
+    return rt.getReg(CPU_OFF.EAX);
+  };
+
+  const hMain = callStd(0x00010000, [0, rt.allocCString('MainWnd'), rt.allocCString('SMAC'), 0, 0, 0, 1024, 768, 0, 0, 0, 0]);
+  const hLB = callStd(0x00010000, [0, rt.allocCString('LISTBOX'), rt.allocCString(''), 0x40000040, 0, 0, 0, 0, hMain, 1, 0, 0]);
+  assert.ok(hLB && hLB !== hMain);
+
+  const readLbItems = () => {
+    const count = callStd(0x00010008, [hLB, 0x018B, 0, 0]); // LB_GETCOUNT
+    const out = [];
+    const txtBuf = rt.alloc(260, 4);
+    for (let i = 0; i < count; i++) {
+      callStd(0x00010008, [hLB, 0x0189, i, txtBuf]); // LB_GETTEXT
+      out.push(rt.readCString(txtBuf, 260));
+    }
+    return out;
+  };
+
+  assert.equal(callStd(0x0001000C, [rt.allocCString('saves')]), 1);
+  assert.equal(callStd(0x00010004, [hMain, rt.allocCString('.'), 1, 0, 0x8010]), 1);
+  assert.deepEqual(readLbItems(), ['[..]', '[auto]']);
+
+  // FindFirstFileA("auto", &wfd) inside C:\SMAC\saves returns directory attribute 0x10
+  const wfd = rt.alloc(320, 4);
+  const hFind = callStd(0x00010010, [rt.allocCString('auto'), wfd]);
+  assert.ok(hFind && hFind !== 0xFFFFFFFF);
+  assert.equal(rt.dv.getUint32(wfd + 0, true), 0x10);
+  assert.equal(rt.readCString(wfd + 44, 64), 'auto');
+
+  // Saving relative "test.sav" inside C:\SMAC\saves stores saves/test.sav and persists to localStorage
+  const payload = new Uint8Array([0x53, 0x4D, 0x41, 0x43]);
+  const dataPtr = rt.alloc(16, 4);
+  const writtenPtr = rt.alloc(4, 4);
+  rt.u8.set(payload, dataPtr);
+  const hFile = callStd(0x00010014, [rt.allocCString('test.sav'), 0x40000000, 0, 0, 2, 0x80, 0]);
+  assert.ok(hFile && hFile !== 0xFFFFFFFF);
+  assert.equal(callStd(0x00010018, [hFile, dataPtr, payload.length, writtenPtr, 0]), 1);
+  assert.equal(callStd(0x0001001C, [hFile]), 1);
+  assert.equal(rt.vfs.get('test.sav')?.rel, 'saves/test.sav');
+  assert.equal(store.listSaves().length, 1);
+  assert.equal(store.listSaves()[0].path, 'saves/test.sav');
+
+  assert.equal(callStd(0x00010004, [hMain, rt.allocCString('.'), 1, 0, 0x20]), 1);
+  assert.deepEqual(readLbItems(), ['test.sav']);
+});
+
+test('Win32Runtime MoveFileA rotates autosaves and syncs persistence callbacks', () => {
+  const writes = [];
+  const deletes = [];
+  const fakePe = {
+    imageBase: 0x400000,
+    sizeOfImage: 0x10000,
+    imports: [
+      { dll: 'KERNEL32.dll', canonicalDll: 'KERNEL32.dll', name: 'MoveFileA', canonicalName: 'MoveFileA', thunkVa: 0x00010000 },
+    ],
+  };
+  const memory = new WebAssembly.Memory({ initial: 1024, maximum: 1024 });
+  const rt = new Win32Runtime({
+    memory,
+    pe: fakePe,
+    onVfsWrite: (rel, bytes) => writes.push({ rel, len: bytes.length }),
+    onVfsDelete: (rel) => deletes.push(rel),
+  });
+  const callStd = (thunk, args) => {
+    const esp = 0x003F0000;
+    rt.dv.setUint32(esp, 0x00401000, true);
+    args.forEach((a, idx) => rt.dv.setUint32(esp + 4 + idx * 4, a >>> 0, true));
+    rt.setReg(CPU_OFF.ESP, esp);
+    rt.dispatchThunk(thunk);
+    return rt.getReg(CPU_OFF.EAX);
+  };
+
+  // Missing source returns 0 with ERROR_FILE_NOT_FOUND
+  assert.equal(callStd(0x00010000, [rt.allocCString('saves\\auto\\missing.sav'), rt.allocCString('saves\\auto\\dst.sav')]), 0);
+  assert.equal(rt.lastError, 2);
+
+  rt.setVfsFile('saves\\auto\\Alpha Centauri Autosave 1.SAV', new Uint8Array([1, 2, 3, 4, 5]));
+  assert.equal(
+    callStd(0x00010000, [
+      rt.allocCString('saves\\auto\\Alpha Centauri Autosave 1.SAV'),
+      rt.allocCString('saves\\auto\\Alpha Centauri Autosave 2.SAV'),
+    ]),
+    1,
+  );
+  assert.equal(rt.vfs.has('alpha centauri autosave 1.sav'), false);
+  assert.equal(rt.vfs.get('alpha centauri autosave 2.sav')?.rel, 'saves/auto/alpha centauri autosave 2.sav');
+  assert.deepEqual(deletes, ['saves/auto/alpha centauri autosave 1.sav']);
+  assert.deepEqual(writes, [{ rel: 'saves/auto/alpha centauri autosave 2.sav', len: 5 }]);
+});
+
+test('x86 decoder, WASM codegen, and interpreter agree on BT/BTS/BTR/BTC memory bit indexing', async () => {
+  // Verify decoding of 0F A3/AB/B3/BB r/m, r, 66 0F AB r/m16, r16, and 66 0F BA imm8 mask
+  const sample = new Uint8Array([
+    0x0F, 0xAB, 0x04, 0x24,             // bts dword ptr [esp], eax
+    0x0F, 0xA3, 0x04, 0x24,             // bt  dword ptr [esp], eax
+    0x0F, 0xB3, 0x04, 0x24,             // btr dword ptr [esp], eax
+    0x0F, 0xBB, 0x04, 0x24,             // btc dword ptr [esp], eax
+    0x66, 0x0F, 0xAB, 0x04, 0x24,       // bts word ptr [esp], ax
+    0x66, 0x0F, 0xBA, 0x24, 0x24, 0x15, // bt word ptr [esp], 0x15 -> masked to 0x05
+  ]);
+  const d0 = decodeInstruction(sample, 0);
+  const d1 = decodeInstruction(sample, 4);
+  const d2 = decodeInstruction(sample, 8);
+  const d3 = decodeInstruction(sample, 12);
+  const d4 = decodeInstruction(sample, 16);
+  const d5 = decodeInstruction(sample, 21);
+  assert.equal(d0.op, 'BTS');
+  assert.equal(d0.ops[0].size, 32);
+  assert.equal(d0.ops[1].size, 32);
+  assert.equal(d1.op, 'BT');
+  assert.equal(d2.op, 'BTR');
+  assert.equal(d3.op, 'BTC');
+  assert.equal(d4.op, 'BTS');
+  assert.equal(d4.ops[0].size, 16);
+  assert.equal(d4.ops[1].size, 16);
+  assert.equal(d5.op, 'BT');
+  assert.equal(d5.ops[0].size, 16);
+  assert.equal(d5.ops[1].val, 0x05);
+
+  // Execute a cumulative sequence mirroring MSVC strcspn 256-bit stack bitmap,
+  // negative bit offset, and 16-bit signed bit offset.
+  const ops = [
+    { bytes: [0x0F, 0xAB, 0x04, 0x24], eax: 92 },           // bts [esp], 92 ('\\') -> dword +2, bit 28
+    { bytes: [0x0F, 0xAB, 0x04, 0x24], eax: 58 },           // bts [esp], 58 (':')  -> dword +1, bit 26
+    { bytes: [0x0F, 0xAB, 0x04, 0x24], eax: 34 },           // bts [esp], 34 ('"')  -> dword +1, bit 2
+    { bytes: [0x0F, 0xAB, 0x04, 0x24], eax: -1 },           // bts [esp], -1        -> dword -1, bit 31
+    { bytes: [0x0F, 0xA3, 0x04, 0x24], eax: 92 },           // bt  [esp], 92 -> CF=1
+    { bytes: [0x0F, 0xA3, 0x04, 0x24], eax: 68 },           // bt  [esp], 68 ('D')  -> CF=0
+    { bytes: [0x0F, 0xA3, 0x04, 0x24], eax: -1 },           // bt  [esp], -1 -> CF=1
+    { bytes: [0x0F, 0xB3, 0x04, 0x24], eax: 58 },           // btr [esp], 58 -> CF=1, clears bit 58
+    { bytes: [0x0F, 0xBB, 0x04, 0x24], eax: 34 },           // btc [esp], 34 -> CF=1, flips bit 34 to 0
+    { bytes: [0x0F, 0xBB, 0x04, 0x24], eax: 68 },           // btc [esp], 68 -> CF=0, flips bit 68 to 1
+    { bytes: [0x66, 0x0F, 0xAB, 0x04, 0x24], eax: 0xFFFF }, // bts word [esp], -1 -> word -1, bit 15
+    { bytes: [0x66, 0x0F, 0xAB, 0x04, 0x24], eax: 18 },     // bts word [esp], 18 -> word +1, bit 2
+  ];
+
+  const runSequence = async (useWasm) => {
+    const memory = new WebAssembly.Memory({ initial: 1024, maximum: 1024 });
+    const u8 = new Uint8Array(memory.buffer);
+    const dv = new DataView(memory.buffer);
+    const baseSp = 0x3F0040;
+    const retSp = 0x3F0100;
+    const entry = 0x401000;
+    const cfs = [];
+
+    for (const tc of ops) {
+      u8.set(tc.bytes, entry);
+      u8.set([0x89, 0xEC, 0xC3], entry + tc.bytes.length); // mov esp, ebp; ret
+      dv.setUint32(retSp, ENTRY_RET_VA, true);
+      dv.setUint32(CPU_STATE_ADDR + CPU_OFF.EAX, tc.eax >>> 0, true);
+      dv.setUint32(CPU_STATE_ADDR + CPU_OFF.ESP, baseSp, true);
+      dv.setUint32(CPU_STATE_ADDR + CPU_OFF.EBP, retSp, true);
+      dv.setUint32(CPU_STATE_ADDR + CPU_OFF.EIP, entry, true);
+      dv.setUint32(CPU_STATE_ADDR + CPU_OFF.EFLAGS, 0x202, true);
+      dv.setUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, CPU_STATUS.RUNNING, true);
+
+      if (useWasm) {
+        const fakePe = {
+          imageBase: 0x400000,
+          entryPointVa: entry,
+          sizeOfImage: 0x10000,
+          sections: [{ name: '.text', virtualAddress: 0x1000, virtualSize: 0x100, rawSize: 0x100, isExecutable: true, isWritable: false }],
+          imports: [],
+          importsByIatVa: new Map(),
+          importsByThunkVa: new Map(),
+        };
+        const cfg = recoverCFG(fakePe, u8, { entryRoots: [entry], maxBlocks: 8, skipCallbackScan: true });
+        const compiled = compileCFGToWasm(cfg, { blockDirAddr: 0x30000, emitWat: false });
+        const mod = await WebAssembly.compile(compiled.wasmBytes);
+        const inst = await WebAssembly.instantiate(mod, {
+          env: { memory, win32_thunk: () => 0, x87_exec: () => 0, interp_one: () => 0 },
+        });
+        assert.equal(inst.exports.run_slice(16), CPU_STATUS.HALTED);
+      } else {
+        execOneInstruction(memory, entry);
+      }
+      cfs.push(dv.getUint32(CPU_STATE_ADDR + CPU_OFF.EFLAGS, true) & 1);
+    }
+    return { cfs, mem: Array.from(u8.slice(baseSp - 8, baseSp + 32)) };
+  };
+
+  const wasmRes = await runSequence(true);
+  const interpRes = await runSequence(false);
+  assert.deepEqual(wasmRes.cfs, [0, 0, 0, 0, 1, 0, 1, 1, 1, 0, 1, 0]);
+  assert.deepEqual(interpRes.cfs, wasmRes.cfs);
+  assert.deepEqual(interpRes.mem, wasmRes.mem);
+
+  // Spot-check bitmap bytes relative to baseSp (offset +8 in slice):
+  // bit -1 / word -1 bit 15 -> byte -1 (slice idx 7) = 0x80
+  // word +1 bit 2 (bit 18)  -> byte +2 (slice idx 10) = 0x04
+  // bit 34 ('"')            -> cleared by BTC
+  // bit 58 (':')            -> cleared by BTR
+  // bit 68 ('D')            -> byte +8 (slice idx 16) = 0x10
+  // bit 92 ('\\')           -> byte +11 (slice idx 19) = 0x10
+  assert.equal(wasmRes.mem[7], 0x80);
+  assert.equal(wasmRes.mem[10], 0x04);
+  assert.equal(wasmRes.mem[12], 0x00);
+  assert.equal(wasmRes.mem[15], 0x00);
+  assert.equal(wasmRes.mem[16], 0x10);
+  assert.equal(wasmRes.mem[19], 0x10);
+});
+

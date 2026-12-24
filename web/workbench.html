@@ -570,7 +570,7 @@ const WIN32_API_CATALOG = {
     KillTimer: 'implemented',
     MessageBoxA: 'implemented',
     MessageBeep: 'stubbed',
-    DlgDirListA: 'stubbed',
+    DlgDirListA: 'implemented',
     FillRect: 'implemented',
     AdjustWindowRectEx: 'implemented',
     SetForegroundWindow: 'implemented',
@@ -1663,11 +1663,12 @@ function decodeInstruction(mem, va, importsByIatVa = null) {
       return mk(`set${CC_NAMES[cc]}`, [d.rmOp], { cc });
     }
 
-    // 0F A3: BT r/m, r
-    if (op2 === 0xA3) {
+    // 0F A3 / AB / B3 / BB: BT / BTS / BTR / BTC r/m, r
+    if (op2 === 0xA3 || op2 === 0xAB || op2 === 0xB3 || op2 === 0xBB) {
+      const bops = { 0xA3: 'bt', 0xAB: 'bts', 0xB3: 'btr', 0xBB: 'btc' };
       const d = decodeModRM(mem, cur, wordSize, fsOverride);
       cur = d.next;
-      return mk('bt', [d.rmOp, { kind: 'reg', reg: d.reg, size: wordSize }]);
+      return mk(bops[op2], [d.rmOp, { kind: 'reg', reg: d.reg, size: wordSize }]);
     }
 
     // 0F AF: IMUL r32, r/m32
@@ -1689,7 +1690,7 @@ function decodeInstruction(mem, va, importsByIatVa = null) {
     if (op2 === 0xBA) {
       const d = decodeModRM(mem, cur, wordSize, fsOverride);
       cur = d.next;
-      const imm = mem[cur++] & 31;
+      const imm = mem[cur++] & (wordSize - 1);
       const bops = { 4: 'bt', 5: 'bts', 6: 'btr', 7: 'btc' };
       if (bops[d.reg]) {
         return mk(bops[d.reg], [d.rmOp, { kind: 'imm', val: imm, size: 8 }]);
@@ -2967,12 +2968,27 @@ function execOneInstruction(memory, va, importsByIatVa = null, cache = null) {
     case 'BTS':
     case 'BTR':
     case 'BTC': {
-      const v = readOp(dv, ops[0]);
-      const bit = readOp(dv, ops[1]) & 31;
-      ef = (ef & ~1) | ((v >>> bit) & 1);
-      if (op === 'BTS') writeOp(dv, ops[0], v | (1 << bit));
-      else if (op === 'BTR') writeOp(dv, ops[0], v & ~(1 << bit));
-      else if (op === 'BTC') writeOp(dv, ops[0], v ^ (1 << bit));
+      const is16 = ops[0].size === 16;
+      const bitMask = is16 ? 15 : 31;
+      if (ops[0].kind === 'mem' && ops[1].kind === 'reg') {
+        const rawIdx = readOp(dv, ops[1]);
+        const idx = is16 ? ((rawIdx << 16) >> 16) : (rawIdx | 0);
+        const bit = idx & bitMask;
+        const byteOff = (idx >> (is16 ? 4 : 5)) << (is16 ? 1 : 2);
+        const addr = (calcAddr(dv, ops[0]) + byteOff) >>> 0;
+        const v = safeLoad(dv, addr, ops[0].size);
+        ef = (ef & ~1) | ((v >>> bit) & 1);
+        if (op === 'BTS') safeStore(dv, addr, ops[0].size, v | (1 << bit));
+        else if (op === 'BTR') safeStore(dv, addr, ops[0].size, v & ~(1 << bit));
+        else if (op === 'BTC') safeStore(dv, addr, ops[0].size, v ^ (1 << bit));
+      } else {
+        const v = readOp(dv, ops[0]);
+        const bit = readOp(dv, ops[1]) & bitMask;
+        ef = (ef & ~1) | ((v >>> bit) & 1);
+        if (op === 'BTS') writeOp(dv, ops[0], v | (1 << bit));
+        else if (op === 'BTR') writeOp(dv, ops[0], v & ~(1 << bit));
+        else if (op === 'BTC') writeOp(dv, ops[0], v ^ (1 << bit));
+      }
       break;
     }
     case 'JMP':
@@ -5625,21 +5641,49 @@ function compileCFGToWasm(cfg, options = {}) {
           emitWriteOpFromTmp(ops[0], L_TMP0);
           e.end();
         } else if (op === 'BT' || op === 'BTS' || op === 'BTR' || op === 'BTC') {
-          emitReadOp(ops[0]);
-          e.lset(L_TMP0);
-          emitReadOp(ops[1]);
-          e.i32(31).op(OP.i32_and).lset(L_TMP1);
-          // CF = (val >> bit) & 1
-          e.lget(L_EFLAGS).i32(~1).op(OP.i32_and)
-            .lget(L_TMP0).lget(L_TMP1).op(OP.i32_shr_u).i32(1).op(OP.i32_and)
-            .op(OP.i32_or).lset(L_EFLAGS);
-          if (op !== 'BT') {
-            e.i32(1).lget(L_TMP1).op(OP.i32_shl).lset(L_TMP2);
-            if (op === 'BTS') e.lget(L_TMP0).lget(L_TMP2).op(OP.i32_or);
-            else if (op === 'BTR') e.lget(L_TMP0).lget(L_TMP2).i32(-1).op(OP.i32_xor).op(OP.i32_and);
-            else e.lget(L_TMP0).lget(L_TMP2).op(OP.i32_xor);
+          const is16 = ops[0].size === 16;
+          const bitMask = is16 ? 15 : 31;
+          if (ops[0].kind === 'mem' && ops[1].kind === 'reg') {
+            emitReadOp(ops[1]);
+            if (is16) {
+              e.i32(16).op(OP.i32_shl).i32(16).op(OP.i32_shr_s);
+            }
+            e.ltee(L_TMP2);
+            e.i32(bitMask).op(OP.i32_and).lset(L_TMP1);
+            emitCalcAddr(ops[0]);
+            e.lget(L_TMP2).i32(is16 ? 4 : 5).op(OP.i32_shr_s)
+              .i32(is16 ? 1 : 2).op(OP.i32_shl)
+              .op(OP.i32_add).ltee(L_ADDR);
+            e.call(is16 ? fnSafeLoad16 : fnSafeLoad32).lset(L_TMP0);
+            // CF = (val >> bit) & 1
+            e.lget(L_EFLAGS).i32(~1).op(OP.i32_and)
+              .lget(L_TMP0).lget(L_TMP1).op(OP.i32_shr_u).i32(1).op(OP.i32_and)
+              .op(OP.i32_or).lset(L_EFLAGS);
+            if (op !== 'BT') {
+              e.i32(1).lget(L_TMP1).op(OP.i32_shl).lset(L_TMP2);
+              if (op === 'BTS') e.lget(L_TMP0).lget(L_TMP2).op(OP.i32_or);
+              else if (op === 'BTR') e.lget(L_TMP0).lget(L_TMP2).i32(-1).op(OP.i32_xor).op(OP.i32_and);
+              else e.lget(L_TMP0).lget(L_TMP2).op(OP.i32_xor);
+              e.lset(L_TMP0);
+              e.lget(L_ADDR).lget(L_TMP0).call(is16 ? fnSafeStore16 : fnSafeStore32);
+            }
+          } else {
+            emitReadOp(ops[0]);
             e.lset(L_TMP0);
-            emitWriteOpFromTmp(ops[0], L_TMP0);
+            emitReadOp(ops[1]);
+            e.i32(bitMask).op(OP.i32_and).lset(L_TMP1);
+            // CF = (val >> bit) & 1
+            e.lget(L_EFLAGS).i32(~1).op(OP.i32_and)
+              .lget(L_TMP0).lget(L_TMP1).op(OP.i32_shr_u).i32(1).op(OP.i32_and)
+              .op(OP.i32_or).lset(L_EFLAGS);
+            if (op !== 'BT') {
+              e.i32(1).lget(L_TMP1).op(OP.i32_shl).lset(L_TMP2);
+              if (op === 'BTS') e.lget(L_TMP0).lget(L_TMP2).op(OP.i32_or);
+              else if (op === 'BTR') e.lget(L_TMP0).lget(L_TMP2).i32(-1).op(OP.i32_xor).op(OP.i32_and);
+              else e.lget(L_TMP0).lget(L_TMP2).op(OP.i32_xor);
+              e.lset(L_TMP0);
+              emitWriteOpFromTmp(ops[0], L_TMP0);
+            }
           }
         } else if (op === 'BSF' || op === 'BSR') {
           emitReadOp(ops[1]);
@@ -6469,8 +6513,16 @@ class Win32Runtime {
     this.startTimeMs = Date.now();
     this.frameCount = 0;
 
-    // Virtual File System + mappings + mmio
+    // Virtual File System + directories + mappings + mmio
     this.vfs = new Map();
+    this.vfsDirs = new Map([
+      ['', ''],
+      ['saves', 'saves'],
+      ['saves/auto', 'auto'],
+      ['maps', 'maps'],
+      ['scenarios', 'scenarios'],
+    ]);
+    this._fsProviderDirsIndexed = false;
     this.openFiles = new Map();
     this.fileMappings = new Map();
     this.mmioHandles = new Map();
@@ -6758,6 +6810,123 @@ class Win32Runtime {
 
   // --- VFS Helpers ---
 
+  getCurrentDirRel() {
+    const cleaned = String(this.currentDir || 'C:\\SMAC')
+      .replace(/\\/g, '/')
+      .replace(/^[A-Za-z]:\/*/, '')
+      .replace(/^smac(?:\/|$)/i, '')
+      .replace(/^\/+|\/+$/g, '');
+    return cleaned.toLowerCase();
+  }
+
+  resolveVfsRel(pathStr) {
+    const raw = String(pathStr || '').trim().replace(/\\/g, '/');
+    if (!raw) return this.getCurrentDirRel();
+    const isAbs = /^[A-Za-z]:/.test(raw) || raw.startsWith('/');
+    let work = raw.replace(/^[A-Za-z]:\/*/, '').replace(/^\/+/, '');
+    if (isAbs) {
+      work = work.replace(/^smac(?:\/|$)/i, '');
+    } else {
+      const cwd = this.getCurrentDirRel();
+      if (cwd) work = `${cwd}/${work}`;
+    }
+    const stack = [];
+    for (const seg of work.split('/')) {
+      if (!seg || seg === '.') continue;
+      if (seg === '..') {
+        if (stack.length > 0) stack.pop();
+        continue;
+      }
+      stack.push(seg.toLowerCase());
+    }
+    return stack.join('/');
+  }
+
+  _registerVfsDir(relDir, rawDisplayPath = '') {
+    const normRel = String(relDir || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').toLowerCase();
+    if (!normRel) {
+      this.vfsDirs.set('', '');
+      return;
+    }
+    const rawCleaned = String(rawDisplayPath || '')
+      .trim()
+      .replace(/\\/g, '/')
+      .replace(/^[A-Za-z]:\/*/, '')
+      .replace(/^smac(?:\/|$)/i, '')
+      .replace(/^\/+|\/+$/g, '');
+    const rawSegs = rawCleaned.split('/').filter((s) => s && s !== '.' && s !== '..');
+    const relSegs = normRel.split('/').filter(Boolean);
+    const useRaw = rawSegs.length === relSegs.length;
+    let prefix = '';
+    for (let i = 0; i < relSegs.length; i++) {
+      prefix = prefix ? `${prefix}/${relSegs[i]}` : relSegs[i];
+      if (!this.vfsDirs.has(prefix)) {
+        const display = useRaw ? rawSegs[i] : relSegs[i];
+        this.vfsDirs.set(prefix, display || relSegs[i]);
+      }
+    }
+  }
+
+  _registerVfsParents(relFilePath, rawPath = '') {
+    const norm = String(relFilePath || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    const slash = norm.lastIndexOf('/');
+    if (slash <= 0) return;
+    const relDir = norm.slice(0, slash);
+    const rawNorm = String(rawPath || '').replace(/\\/g, '/');
+    const rawSlash = rawNorm.lastIndexOf('/');
+    const rawDir = rawSlash > 0 ? rawNorm.slice(0, rawSlash) : '';
+    this._registerVfsDir(relDir, rawDir);
+  }
+
+  _ensureProviderFileList() {
+    if (this._fsProviderFileList) return this._fsProviderFileList;
+    if (!this.fsProvider || typeof this.fsProvider.listFiles !== 'function') {
+      this._fsProviderFileList = [];
+      this._fsProviderDirsIndexed = true;
+      return this._fsProviderFileList;
+    }
+    this._fsProviderFileList = this.fsProvider.listFiles().map((f) => {
+      const rawPath = String(f.path || f.name || '').replace(/\\/g, '/');
+      const fPath = rawPath.toLowerCase();
+      const slash = fPath.lastIndexOf('/');
+      const dir = slash >= 0 ? fPath.slice(0, slash) : '';
+      if (dir) {
+        const rawSlash = rawPath.lastIndexOf('/');
+        this._registerVfsDir(dir, rawSlash >= 0 ? rawPath.slice(0, rawSlash) : '');
+      }
+      return {
+        name: f.name,
+        nameLower: f.name.toLowerCase(),
+        dir,
+        size: f.size || 0,
+      };
+    });
+    this._fsProviderDirsIndexed = true;
+    return this._fsProviderFileList;
+  }
+
+  _hasVfsDir(relDir) {
+    this._ensureProviderFileList();
+    return this.vfsDirs.has(String(relDir || '').replace(/^\/+|\/+$/g, '').toLowerCase());
+  }
+
+  _listChildDirs(parentRelDir) {
+    this._ensureProviderFileList();
+    const parent = String(parentRelDir || '').replace(/^\/+|\/+$/g, '').toLowerCase();
+    const out = [];
+    for (const [rel, displayName] of this.vfsDirs.entries()) {
+      if (!rel) continue;
+      if (parent === '') {
+        if (!rel.includes('/')) out.push({ rel, name: displayName });
+      } else if (rel.startsWith(`${parent}/`)) {
+        const rest = rel.slice(parent.length + 1);
+        if (rest && !rest.includes('/')) out.push({ rel, name: displayName });
+      }
+    }
+    out.sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+    return out;
+  }
+
   normalizeVfsRel(pathStr) {
     const cleaned = (pathStr || '')
       .replace(/\\/g, '/')
@@ -6776,7 +6945,8 @@ class Win32Runtime {
 
   setVfsFile(name, bytes) {
     const norm = this.normalizeVfsName(name);
-    const rel = this.normalizeVfsRel(name) || norm;
+    const rel = this.resolveVfsRel(name) || norm;
+    this._registerVfsParents(rel, name);
     this.vfs.set(norm, { name: name.split(/[\\/]/).pop() || name, rel, bytes: new Uint8Array(bytes) });
   }
 
@@ -6863,7 +7033,13 @@ class Win32Runtime {
         lines.push(`[${section}]`, `${key}=${value}`);
       }
     }
+    while (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
     this.setVfsText(filename, lines.join('\r\n') + '\r\n');
+    if (typeof this.onVfsWrite === 'function') {
+      const norm = this.normalizeVfsName(filename);
+      const v = this.vfs.get(norm);
+      if (v) this.onVfsWrite(v.rel || norm, v.bytes);
+    }
   }
 
   // --- Input & Timer Injection ---
@@ -7807,9 +7983,12 @@ class Win32Runtime {
     reg('KERNEL32.dll', 'GetCurrentDirectoryA', (rt) => {
       const nBufferLength = rt.readArg(0);
       const lpBuffer = rt.readArg(1);
-      const dir = 'C:\\SMAC';
-      if (lpBuffer && nBufferLength > dir.length) rt.writeCString(lpBuffer, dir);
-      return rt.returnStdcall(2, dir.length);
+      const dir = rt.currentDir || 'C:\\SMAC';
+      if (lpBuffer && nBufferLength > dir.length) {
+        rt.writeCString(lpBuffer, dir);
+        return rt.returnStdcall(2, dir.length);
+      }
+      return rt.returnStdcall(2, dir.length + 1);
     });
     reg('KERNEL32.dll', 'GetModuleFileNameA', (rt) => {
       const lpFilename = rt.readArg(1);
@@ -7852,12 +8031,19 @@ class Win32Runtime {
       const path = rt.readCString(rt.readArg(0), 260);
       const access = rt.readArg(1);
       const creation = rt.readArg(4);
+      const resolvedRel = rt.resolveVfsRel(path);
+      const baseName = path.split(/[\\/]/).pop() || path;
       let file = rt.getVfsFile(path);
       let dirty = false;
       if (!file) {
         if (creation === 2 || creation === 4 || (access & 0x40000000)) {
-          rt.setVfsFile(path, new Uint8Array(0));
+          rt.setVfsFile(resolvedRel || path, new Uint8Array(0));
           file = rt.getVfsFile(path);
+          if (file) {
+            file.name = baseName;
+            file.rel = resolvedRel || file.rel;
+            rt._registerVfsParents(file.rel, path);
+          }
           dirty = true;
         } else {
           rt.lastError = 2; // ERROR_FILE_NOT_FOUND
@@ -7866,7 +8052,9 @@ class Win32Runtime {
       } else if (creation === 2 || creation === 5) {
         // CREATE_ALWAYS (2) or TRUNCATE_EXISTING (5)
         file.bytes = new Uint8Array(0);
-        file.rel = rt.normalizeVfsRel(path) || file.rel;
+        file.rel = resolvedRel || file.rel;
+        file.name = baseName || file.name;
+        rt._registerVfsParents(file.rel, path);
         dirty = true;
       }
       const handle = (rt.nextHandle += 4);
@@ -7998,11 +8186,25 @@ class Win32Runtime {
       const title = rt.readCString(rt.readArg(2), 128);
       const w = rt.readArg(6) | 0;
       const h = rt.readArg(7) | 0;
+      const parentHwnd = rt.readArg(8);
+      const controlId = rt.readArg(9);
       const width = w > 0 && w < 4096 ? w : (rt.ddDisplayWidth || 320);
       const height = h > 0 && h < 4096 ? h : (rt.ddDisplayHeight || 200);
       const cls = rt.windowClasses.get(clsName.toLowerCase());
+      const isListBox = clsName.toLowerCase() === 'listbox';
       const hwnd = (rt.nextHandle += 4);
-      const win = { hwnd, className: clsName, title, wndProc: cls?.wndProc || 0, width, height };
+      const win = {
+        hwnd,
+        className: clsName,
+        title,
+        wndProc: cls?.wndProc || 0,
+        width,
+        height,
+        parentHwnd,
+        controlId,
+        isListBox,
+        items: isListBox ? [] : null,
+      };
       rt.windows.set(hwnd, win);
       if (!rt.primaryHwnd) rt.primaryHwnd = hwnd;
       rt.dirtyPaint = true;
@@ -8024,7 +8226,11 @@ class Win32Runtime {
       }
       return CPU_STATUS.RUNNING;
     });
-    reg('USER32.dll', 'DestroyWindow', (rt) => rt.returnStdcall(1, 1));
+    reg('USER32.dll', 'DestroyWindow', (rt) => {
+      const hwnd = rt.readArg(0);
+      if (hwnd && hwnd !== rt.primaryHwnd) rt.windows.delete(hwnd);
+      return rt.returnStdcall(1, 1);
+    });
     reg('USER32.dll', 'InvalidateRect', (rt) => {
       rt.dirtyPaint = true;
       return rt.returnStdcall(3, 1);
@@ -8172,7 +8378,51 @@ class Win32Runtime {
     });
     reg('USER32.dll', 'SendMessageA', (rt) => {
       const hwnd = rt.readArg(0);
-      const win = rt.windows.get(hwnd) || rt.windows.get(rt.primaryHwnd);
+      const exactWin = rt.windows.get(hwnd);
+      if (exactWin?.isListBox) {
+        const msg = rt.readArg(1);
+        const wp = rt.readArg(2);
+        const lp = rt.readArg(3);
+        const items = exactWin.items;
+        if (msg === 0x0180) { // LB_ADDSTRING
+          items.push(rt.readCString(lp, 512));
+          return rt.returnStdcall(4, items.length - 1);
+        }
+        if (msg === 0x0181) { // LB_INSERTSTRING
+          const s = rt.readCString(lp, 512);
+          const idx = (wp | 0) < 0 || wp > items.length ? items.length : wp;
+          items.splice(idx, 0, s);
+          return rt.returnStdcall(4, idx);
+        }
+        if (msg === 0x0182) { // LB_DELETESTRING
+          if (wp < items.length) {
+            items.splice(wp, 1);
+            return rt.returnStdcall(4, items.length);
+          }
+          return rt.returnStdcall(4, 0xFFFFFFFF);
+        }
+        if (msg === 0x0184) { // LB_RESETCONTENT
+          items.length = 0;
+          return rt.returnStdcall(4, 0);
+        }
+        if (msg === 0x0189) { // LB_GETTEXT
+          if (wp < items.length) {
+            const s = items[wp];
+            if (lp) rt.writeCString(lp, s);
+            return rt.returnStdcall(4, s.length);
+          }
+          return rt.returnStdcall(4, 0xFFFFFFFF);
+        }
+        if (msg === 0x018A) { // LB_GETTEXTLEN
+          if (wp < items.length) return rt.returnStdcall(4, items[wp].length);
+          return rt.returnStdcall(4, 0xFFFFFFFF);
+        }
+        if (msg === 0x018B) { // LB_GETCOUNT
+          return rt.returnStdcall(4, items.length);
+        }
+        return rt.returnStdcall(4, 0);
+      }
+      const win = exactWin || rt.windows.get(rt.primaryHwnd);
       if (win?.wndProc) {
         // Stack already contains [retAddr, hwnd, msg, wp, lp] in exact WndProc stdcall layout
         rt.setReg(CPU_OFF.EIP, win.wndProc);
@@ -9033,7 +9283,17 @@ class Win32Runtime {
       return rt.returnStdcall(2, 0);
     });
     reg('KERNEL32.dll', 'SetCurrentDirectoryA', (rt) => {
-      rt.currentDir = rt.readCString(rt.readArg(0), 260) || 'C:\\SMAC';
+      const rawPath = rt.readCString(rt.readArg(0), 260).trim();
+      if (!rawPath) {
+        rt.lastError = 3; // ERROR_PATH_NOT_FOUND
+        return rt.returnStdcall(1, 0);
+      }
+      const targetRel = rt.resolveVfsRel(rawPath);
+      if (!rt._hasVfsDir(targetRel)) {
+        rt.lastError = 3; // ERROR_PATH_NOT_FOUND
+        return rt.returnStdcall(1, 0);
+      }
+      rt.currentDir = targetRel ? `C:\\SMAC\\${targetRel.replace(/\//g, '\\')}` : 'C:\\SMAC';
       return rt.returnStdcall(1, 1);
     });
     reg('KERNEL32.dll', 'GetSystemTime', (rt) => {
@@ -9139,22 +9399,55 @@ class Win32Runtime {
     reg('KERNEL32.dll', 'ResumeThread', (rt) => rt.returnStdcall(1, 0));
     reg('KERNEL32.dll', 'ExitThread', (rt) => rt.returnStdcall(1, 0));
     reg('KERNEL32.dll', 'WinExec', (rt) => rt.returnStdcall(2, 33));
-    reg('KERNEL32.dll', 'CreateDirectoryA', (rt) => rt.returnStdcall(2, 1));
+    reg('KERNEL32.dll', 'CreateDirectoryA', (rt) => {
+      const rawPath = rt.readCString(rt.readArg(0), 260).trim();
+      if (!rawPath) {
+        rt.lastError = 3; // ERROR_PATH_NOT_FOUND
+        return rt.returnStdcall(2, 0);
+      }
+      const targetRel = rt.resolveVfsRel(rawPath);
+      rt._registerVfsDir(targetRel, rawPath);
+      return rt.returnStdcall(2, 1);
+    });
     reg('KERNEL32.dll', 'DeleteFileA', (rt) => {
       const rawPath = rt.readCString(rt.readArg(0), 260);
       const key = rt.normalizeVfsName(rawPath);
+      const resolvedRel = rt.resolveVfsRel(rawPath);
       const existing = rt.vfs.get(key);
       if (existing) {
         rt.vfs.delete(key);
         if (typeof rt.onVfsDelete === 'function') {
-          rt.onVfsDelete(existing.rel || rt.normalizeVfsRel(rawPath) || key);
+          rt.onVfsDelete(existing.rel || resolvedRel || key);
         }
         return rt.returnStdcall(1, 1);
       }
       rt.lastError = 2; // ERROR_FILE_NOT_FOUND
       return rt.returnStdcall(1, 0);
     });
-    reg('KERNEL32.dll', 'MoveFileA', (rt) => rt.returnStdcall(2, 1));
+    reg('KERNEL32.dll', 'MoveFileA', (rt) => {
+      const srcRaw = rt.readCString(rt.readArg(0), 260);
+      const dstRaw = rt.readCString(rt.readArg(1), 260);
+      const srcKey = rt.normalizeVfsName(srcRaw);
+      const existing = rt.vfs.get(srcKey);
+      if (!existing) {
+        rt.lastError = 2; // ERROR_FILE_NOT_FOUND
+        return rt.returnStdcall(2, 0);
+      }
+      const oldRel = existing.rel || rt.resolveVfsRel(srcRaw) || srcKey;
+      const dstKey = rt.normalizeVfsName(dstRaw);
+      const newRel = rt.resolveVfsRel(dstRaw) || dstKey;
+      const newName = dstRaw.split(/[\\/]/).pop() || dstRaw;
+      rt.vfs.delete(srcKey);
+      rt.vfs.set(dstKey, { name: newName, rel: newRel, bytes: existing.bytes });
+      rt._registerVfsParents(newRel, dstRaw);
+      if (oldRel !== newRel && typeof rt.onVfsDelete === 'function') {
+        rt.onVfsDelete(oldRel);
+      }
+      if (typeof rt.onVfsWrite === 'function') {
+        rt.onVfsWrite(newRel, existing.bytes);
+      }
+      return rt.returnStdcall(2, 1);
+    });
     reg('KERNEL32.dll', 'FatalAppExitA', (rt) => {
       rt.debugLogs.push(`[FatalAppExit] ${rt.readCString(rt.readArg(1), 512)}`);
       rt.returnStdcall(2, 0);
@@ -9293,7 +9586,109 @@ class Win32Runtime {
       rt.mouseY = rt.readArg(1) | 0;
       return rt.returnStdcall(2, 1);
     });
-    reg('USER32.dll', 'DlgDirListA', (rt) => rt.returnStdcall(5, 0));
+    const compileWin32Wildcard = (pattern) => {
+      const pat = (pattern || '*').trim() || '*';
+      if (pat === '*.*' || pat === '*') return () => true;
+      if (!/[*?]/.test(pat)) {
+        const lower = pat.toLowerCase();
+        return (nameLower) => nameLower === lower;
+      }
+      const esc = pat.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
+      const re = new RegExp(`^${esc}$`, 'i');
+      return (nameLower) => re.test(nameLower);
+    };
+    reg('USER32.dll', 'DlgDirListA', (rt) => {
+      const hDlg = rt.readArg(0);
+      const lpPathSpec = rt.readArg(1);
+      const nIDListBox = rt.readArg(2);
+      const uFileType = rt.readArg(4);
+      let lb = null;
+      for (const w of rt.windows.values()) {
+        if (!w.isListBox) continue;
+        if (w.parentHwnd === hDlg && w.controlId === nIDListBox) {
+          lb = w;
+          break;
+        }
+        if (!lb && w.controlId === nIDListBox) lb = w;
+      }
+      const rawSpec = (lpPathSpec ? rt.readCString(lpPathSpec, 260) : '').trim() || '*.*';
+      const cleaned = rawSpec.replace(/\\/g, '/');
+      const hasWild = /[*?]/.test(cleaned);
+      let targetDir = rt.getCurrentDirRel();
+      let basePat = '*';
+      if (!hasWild) {
+        const candDir = rt.resolveVfsRel(cleaned);
+        if (rt._hasVfsDir(candDir)) {
+          targetDir = candDir;
+          basePat = '*';
+          rt.currentDir = targetDir ? `C:\\SMAC\\${targetDir.replace(/\//g, '\\')}` : 'C:\\SMAC';
+        } else {
+          const slash = cleaned.lastIndexOf('/');
+          if (slash >= 0) {
+            const dirPart = cleaned.slice(0, slash) || (cleaned.startsWith('/') ? '/' : '');
+            targetDir = rt.resolveVfsRel(dirPart);
+            basePat = cleaned.slice(slash + 1) || '*';
+          } else {
+            targetDir = rt.getCurrentDirRel();
+            basePat = cleaned;
+          }
+        }
+      } else {
+        const slash = cleaned.lastIndexOf('/');
+        if (slash >= 0) {
+          const dirPart = cleaned.slice(0, slash) || (cleaned.startsWith('/') ? '/' : '');
+          targetDir = rt.resolveVfsRel(dirPart);
+          basePat = cleaned.slice(slash + 1) || '*';
+          if (rt._hasVfsDir(targetDir)) {
+            rt.currentDir = targetDir ? `C:\\SMAC\\${targetDir.replace(/\//g, '\\')}` : 'C:\\SMAC';
+          }
+        } else {
+          targetDir = rt.getCurrentDirRel();
+          basePat = cleaned;
+        }
+      }
+      if (!rt._hasVfsDir(targetDir)) {
+        rt.lastError = 3; // ERROR_PATH_NOT_FOUND
+        return rt.returnStdcall(5, 0);
+      }
+      const items = [];
+      if ((uFileType & 0x0010) !== 0) { // DDL_DIRECTORY
+        if (targetDir !== '') items.push('[..]');
+        for (const d of rt._listChildDirs(targetDir)) {
+          items.push(`[${d.name}]`);
+        }
+      }
+      const includeFiles = (uFileType & 0x8000) === 0 || (uFileType & 0x0027) !== 0;
+      if (includeFiles) {
+        const matcher = compileWin32Wildcard(basePat);
+        const seen = new Set();
+        const fileNames = [];
+        for (const f of rt.vfs.values()) {
+          const fPath = (f.rel || f.name || '').replace(/\\/g, '/').toLowerCase();
+          const slash = fPath.lastIndexOf('/');
+          const fDir = slash >= 0 ? fPath.slice(0, slash) : '';
+          if (fDir !== targetDir) continue;
+          const nameLower = f.name.toLowerCase();
+          if (matcher(nameLower) && !seen.has(nameLower)) {
+            seen.add(nameLower);
+            fileNames.push(f.name);
+          }
+        }
+        const providerList = rt._ensureProviderFileList();
+        for (let i = 0; i < providerList.length; i++) {
+          const f = providerList[i];
+          if (f.dir !== targetDir) continue;
+          if (matcher(f.nameLower) && !seen.has(f.nameLower)) {
+            seen.add(f.nameLower);
+            fileNames.push(f.name);
+          }
+        }
+        fileNames.sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+        for (const name of fileNames) items.push(name);
+      }
+      if (lb) lb.items = items;
+      return rt.returnStdcall(5, 1);
+    });
     reg('USER32.dll', 'MessageBeep', (rt) => rt.returnStdcall(1, 1));
     reg('USER32.dll', 'PostThreadMessageA', (rt) => rt.returnStdcall(4, 1));
     reg('USER32.dll', 'CreateIconIndirect', (rt) => rt.returnStdcall(1, 0x10003));
@@ -9481,18 +9876,9 @@ class Win32Runtime {
       return rt.returnStdcall(6, n);
     });
 
-    const compileWildcard = (pattern) => {
-      if (!/[*?]/.test(pattern)) {
-        const lower = pattern.toLowerCase();
-        return (nameLower) => nameLower === lower;
-      }
-      const esc = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
-      const re = new RegExp(`^${esc}$`, 'i');
-      return (nameLower) => re.test(nameLower);
-    };
     const writeFindData = (rt, ptr, item) => {
       rt.u8.fill(0, ptr, ptr + 320);
-      rt.dv.setUint32(ptr + 0, 0x80, true); // FILE_ATTRIBUTE_NORMAL
+      rt.dv.setUint32(ptr + 0, item.attributes ?? 0x80, true);
       rt.dv.setUint32(ptr + 32, item.size >>> 0, true); // nFileSizeLow
       const fname = (item.name || '').slice(0, 259);
       rt.writeCString(ptr + 44, fname);
@@ -9500,43 +9886,60 @@ class Win32Runtime {
     reg('KERNEL32.dll', 'FindFirstFileA', (rt) => {
       const rawPat = rt.readCString(rt.readArg(0), 260);
       const lpFind = rt.readArg(1);
-      const cleaned = (rawPat || '').replace(/\\/g, '/').replace(/^[A-Za-z]:\/*/, '').replace(/^smac\//i, '').replace(/^\.\//, '');
-      const basePat = cleaned.split('/').pop() || '*';
-      const dirPat = cleaned.includes('/') ? cleaned.slice(0, cleaned.lastIndexOf('/')).toLowerCase() : '';
-      const matcher = compileWildcard(basePat);
+      let cleaned = (rawPat || '').trim().replace(/\\/g, '/');
+      if (cleaned.length > 1 && cleaned.endsWith('/') && !/^[A-Za-z]:\/$/.test(cleaned)) {
+        cleaned = cleaned.replace(/\/+$/, '');
+      }
+      let dirPat;
+      let basePat;
+      const lastSlash = cleaned.lastIndexOf('/');
+      if (lastSlash >= 0) {
+        const dirPart = cleaned.slice(0, lastSlash) || (cleaned.startsWith('/') ? '/' : '');
+        dirPat = rt.resolveVfsRel(dirPart);
+        basePat = cleaned.slice(lastSlash + 1) || '*';
+      } else if (/^[A-Za-z]:$/.test(cleaned)) {
+        dirPat = '';
+        basePat = '*';
+      } else {
+        dirPat = rt.getCurrentDirRel();
+        basePat = cleaned || '*';
+      }
+      const matcher = compileWin32Wildcard(basePat);
       const seen = new Set();
       const matches = [];
       for (const f of rt.vfs.values()) {
         const fPath = (f.rel || f.name || '').replace(/\\/g, '/').toLowerCase();
         const slash = fPath.lastIndexOf('/');
         const fDir = slash >= 0 ? fPath.slice(0, slash) : '';
-        if (dirPat && fDir !== dirPat) continue;
+        if (fDir !== dirPat) continue;
         const nameLower = f.name.toLowerCase();
         if (matcher(nameLower) && !seen.has(nameLower)) {
           seen.add(nameLower);
-          matches.push({ name: f.name, size: f.bytes.length });
+          matches.push({ name: f.name, size: f.bytes.length, attributes: 0x80 });
         }
       }
-      if (rt.fsProvider && typeof rt.fsProvider.listFiles === 'function') {
-        if (!rt._fsProviderFileList) {
-          rt._fsProviderFileList = rt.fsProvider.listFiles().map((f) => {
-            const fPath = (f.path || f.name || '').replace(/\\/g, '/').toLowerCase();
-            const slash = fPath.lastIndexOf('/');
-            return {
-              name: f.name,
-              nameLower: f.name.toLowerCase(),
-              dir: slash >= 0 ? fPath.slice(0, slash) : '',
-              size: f.size || 0,
-            };
-          });
+      for (const d of rt._listChildDirs(dirPat)) {
+        const nameLower = d.name.toLowerCase();
+        if (matcher(nameLower) && !seen.has(nameLower)) {
+          seen.add(nameLower);
+          matches.push({ name: d.name, size: 0, attributes: 0x10 });
         }
-        const list = rt._fsProviderFileList;
+      }
+      const list = rt._ensureProviderFileList();
+      for (let i = 0; i < list.length; i++) {
+        const f = list[i];
+        if (f.dir !== dirPat) continue;
+        if (matcher(f.nameLower) && !seen.has(f.nameLower)) {
+          seen.add(f.nameLower);
+          matches.push({ name: f.name, size: f.size, attributes: 0x80 });
+        }
+      }
+      if (matches.length === 0 && dirPat === '') {
         for (let i = 0; i < list.length; i++) {
           const f = list[i];
-          if (dirPat && f.dir !== dirPat) continue;
           if (matcher(f.nameLower) && !seen.has(f.nameLower)) {
             seen.add(f.nameLower);
-            matches.push({ name: f.name, size: f.size });
+            matches.push({ name: f.name, size: f.size, attributes: 0x80 });
           }
         }
       }
