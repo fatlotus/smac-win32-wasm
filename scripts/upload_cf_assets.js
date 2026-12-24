@@ -77,28 +77,33 @@ async function main() {
   };
   fs.writeFileSync(path.join(stageDir, 'manifest.json'), JSON.stringify(combinedManifest, null, 2));
 
+  const onlyMode = (args.only || '').toLowerCase();
   const uploads = [];
-  uploads.push({
-    key: '__auth/proof_table.json',
-    file: path.join(stageDir, 'auth', 'proof_table.json'),
-    contentType: 'application/json',
-  });
+  if (onlyMode !== 'wasm') {
+    uploads.push({
+      key: '__auth/proof_table.json',
+      file: path.join(stageDir, 'auth', 'proof_table.json'),
+      contentType: 'application/json',
+    });
+  }
   uploads.push({
     key: 'manifest.json',
     file: path.join(stageDir, 'manifest.json'),
     contentType: 'application/json',
   });
-  uploads.push({
-    key: `packs/${packsManifest.pe.file}`,
-    file: path.join(stageDir, 'packs', packsManifest.pe.file),
-    contentType: 'application/gzip',
-  });
-  for (const p of packsManifest.corePacks) {
+  if (onlyMode !== 'wasm') {
     uploads.push({
-      key: `packs/${p.file}`,
-      file: path.join(stageDir, 'packs', p.file),
+      key: `packs/${packsManifest.pe.file}`,
+      file: path.join(stageDir, 'packs', packsManifest.pe.file),
       contentType: 'application/gzip',
     });
+    for (const p of packsManifest.corePacks) {
+      uploads.push({
+        key: `packs/${p.file}`,
+        file: path.join(stageDir, 'packs', p.file),
+        contentType: 'application/gzip',
+      });
+    }
   }
   for (const b of wasmManifest.bundles) {
     uploads.push({
@@ -107,12 +112,14 @@ async function main() {
       contentType: 'application/gzip',
     });
   }
-  for (const m of moviesManifest.movies) {
-    uploads.push({
-      key: `movies/${m.file}`,
-      file: path.join(stageDir, 'movies', m.file),
-      contentType: 'video/mp4',
-    });
+  if (onlyMode !== 'wasm') {
+    for (const m of moviesManifest.movies) {
+      uploads.push({
+        key: `movies/${m.file}`,
+        file: path.join(stageDir, 'movies', m.file),
+        contentType: 'video/mp4',
+      });
+    }
   }
 
   let totalBytes = 0;

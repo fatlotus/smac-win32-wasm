@@ -75,8 +75,9 @@ void main() {
 }`;
 
 export class WebGLPresenter {
-  constructor(canvas) {
+  constructor(canvas, options = {}) {
     this.canvas = canvas;
+    this.preserveDrawingBuffer = options.preserveDrawingBuffer !== false;
     this.isWebGL2 = false;
     this.gl = null;
     this.nearest = true;
@@ -99,11 +100,12 @@ export class WebGLPresenter {
   }
 
   _initGL() {
-    let gl = this.canvas.getContext('webgl2', { antialias: false, alpha: false, preserveDrawingBuffer: true });
+    const ctxOpts = { antialias: false, alpha: false, preserveDrawingBuffer: this.preserveDrawingBuffer };
+    let gl = this.canvas.getContext('webgl2', ctxOpts);
     if (gl) {
       this.isWebGL2 = true;
     } else {
-      gl = this.canvas.getContext('webgl', { antialias: false, alpha: false, preserveDrawingBuffer: true });
+      gl = this.canvas.getContext('webgl', ctxOpts);
       this.isWebGL2 = false;
     }
     if (!gl) {
@@ -137,6 +139,10 @@ export class WebGLPresenter {
     this.uMode = gl.getUniformLocation(prog, 'u_mode');
     this.uScanlines = gl.getUniformLocation(prog, 'u_scanlines');
     this.uRes = gl.getUniformLocation(prog, 'u_res');
+
+    gl.useProgram(prog);
+    gl.uniform1i(this.uFb, 0);
+    gl.uniform1i(this.uPal, 1);
 
     this.fbTex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, this.fbTex);

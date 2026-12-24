@@ -179,9 +179,9 @@ export async function buildPrecompiledBundles(peBytes, options = {}) {
   const scratchMem = new Uint8Array(Math.max(16 * 1024 * 1024, pe.imageBase + pe.sizeOfImage + 0x10000));
   mapPE32IntoMemory(pe, scratchMem);
 
-  const maxRegionBlocks = options.maxRegionBlocks ?? 192;
+  const maxRegionBlocks = options.maxRegionBlocks ?? 768;
   const maxRawShardBytes = options.maxRawShardBytes ?? 12 * 1024 * 1024;
-  const maxTotalRawBytes = options.maxTotalRawBytes ?? 64 * 1024 * 1024;
+  const maxTotalRawBytes = options.maxTotalRawBytes ?? 84 * 1024 * 1024;
   const hookVas = options.hookVas
     ? (options.hookVas instanceof Set ? options.hookVas : new Set([...options.hookVas].map((v) => v >>> 0)))
     : new Set();
@@ -255,7 +255,7 @@ export async function buildPrecompiledBundles(peBytes, options = {}) {
     const dirBytes = (Math.max(12, cfg.blocks.length * 12) + 15) & ~15;
     if (dirCursor + dirBytes > PRECOMPILED_DIR_END) break;
 
-    const compiled = compileCFGToWasm(cfg, { blockDirAddr: dirCursor });
+    const compiled = compileCFGToWasm(cfg, { blockDirAddr: dirCursor, emitWat: false });
     if (options.validate && !WebAssembly.validate(compiled.wasmBytes)) {
       continue;
     }

@@ -22,7 +22,7 @@ const args = Object.fromEntries(
 const gameDir = path.resolve(args.src || DEFAULT_GAME_DIR);
 const outDir = path.resolve(args.out || DEFAULT_OUT_DIR);
 const maxPrologues = Number(args.maxPrologues || 2500);
-const maxTotalRawBytes = Number(args.maxTotalRawBytes || 48 * 1024 * 1024);
+const maxTotalRawBytes = Number(args.maxTotalRawBytes || 84 * 1024 * 1024);
 
 function buildFsIndex(rootDir) {
   const byRel = new Map();
@@ -83,37 +83,68 @@ async function collectHotSeeds(peBytes) {
     }
   };
 
+  const maxRegionBlocks = Number(args.maxRegionBlocks || 768);
   // Phase 1: Main Menu
   runSteps(120, 8000000, () => session.runtime.frameCount >= 14);
   runSteps(8, 2000000);
 
-  // Phase 2: Quick Start click
-  session.runtime.pushMouseMove(825, 355, 0);
-  runSteps(4, 2000000);
-  session.runtime.pushMouseButton(0, true, 825, 355);
-  runSteps(2, 2000000);
-  session.runtime.pushMouseButton(0, false, 825, 355);
-  runSteps(160, 8000000, () => session.runtime.frameCount >= 24);
+  const advance = (steps, msPerStep = 25, budget = 3000000) => {
+    for (let i = 0; i < steps; i++) {
+      for (const t of session.runtime.timers) t.lastFired = (t.lastFired || 0) - msPerStep;
+      for (const m of session.runtime.mmTimers.values()) m.lastFired = (m.lastFired || 0) - msPerStep;
+      const st = session.runFrame(budget);
+      if (st === CPU_STATUS.HALTED || st === CPU_STATUS.UNMAPPED_EIP || st === CPU_STATUS.UNIMPLEMENTED_OP) break;
+    }
+  };
 
-  // Phase 3: Dismiss PLANETFALL! / Base Name / Tour
+  // Phase 2: Quick Start -> PLANETFALL!
+  session.runtime.pushMouseMove(825, 355, 0);
+  advance(4, 20, 2000000);
+  session.runtime.pushMouseButton(0, true, 825, 355);
+  advance(2, 20, 2000000);
+  session.runtime.pushMouseButton(0, false, 825, 355);
+  for (let i = 0; i < 200 && session.runtime.frameCount < 24; i++) advance(1, 20, 10000000);
+
+  // Phase 3: Dismiss PLANETFALL! -> colony pod landing -> Base Name -> Tour -> live map
   session.runtime.pushKey(0x0D, true);
   session.runtime.pushMessage(0x0102, 0x0D, 1);
   session.runtime.pushKey(0x0D, false);
-  runSteps(100, 6000000, () => session.runtime.frameCount >= 40);
-
-  // Phase 4: Probe base click & drag
+  advance(140, 40, 3000000);
   session.runtime.pushMouseMove(500, 333, 0);
   session.runtime.pushMouseButton(0, true, 500, 333);
-  runSteps(4, 2000000);
+  advance(2, 20, 2000000);
   session.runtime.pushMouseButton(0, false, 500, 333);
-  runSteps(30, 4000000);
+  advance(40, 30, 3000000);
   session.runtime.pushKey(0x1B, true);
   session.runtime.pushMessage(0x0102, 0x1B, 1);
   session.runtime.pushKey(0x1B, false);
-  runSteps(20, 4000000);
+  advance(18, 30, 3000000);
+
+  // Phase 4: Interactive hotspots (mouse sweep, wheel zoom in/out, Base Screen open/close, right-click menu open/close)
+  for (let x = 200; x <= 700; x += 50) session.runtime.pushMouseMove(x, 300, 0);
+  advance(10, 20, 2000000);
+  session.runtime.pushMouseWheel(120, 512, 300, 0);
+  advance(8, 20, 2000000);
+  session.runtime.pushMouseWheel(-120, 512, 300, 0);
+  advance(8, 20, 2000000);
+  session.runtime.pushMouseMove(512, 300, 0);
+  session.runtime.pushMouseButton(0, true, 512, 300);
+  session.runtime.pushMouseButton(0, false, 512, 300);
+  advance(10, 20, 2000000);
+  session.runtime.pushKey(0x1B, true);
+  session.runtime.pushMessage(0x0102, 0x1B, 1);
+  session.runtime.pushKey(0x1B, false);
+  advance(8, 20, 2000000);
+  session.runtime.pushMouseButton(2, true, 512, 300);
+  session.runtime.pushMouseButton(2, false, 512, 300);
+  advance(10, 20, 2000000);
+  session.runtime.pushKey(0x1B, true);
+  session.runtime.pushMessage(0x0102, 0x1B, 1);
+  session.runtime.pushKey(0x1B, false);
+  advance(8, 20, 2000000);
 
   const seedEntryVas = session.jitEngine.regions.map((r) => r.entryVa >>> 0);
-  console.log(`Captured ${seedEntryVas.length} hot entry VAs across ${session.runtime.frameCount} frames (hookCalls=${session.jitEngine.stats.hookCalls})`);
+  console.log(`Captured ${seedEntryVas.length} hot entry VAs across ${session.runtime.frameCount} frames (hookCalls=${session.jitEngine.stats.hookCalls}, maxRegionBlocks=${maxRegionBlocks})`);
   return seedEntryVas;
 }
 
@@ -125,11 +156,12 @@ async function main() {
   const peBytes = new Uint8Array(fs.readFileSync(exePath));
   const seedEntryVas = await collectHotSeeds(peBytes);
 
-  console.log('Building precompiled SWPK shards...');
+  const maxRegionBlocks = Number(args.maxRegionBlocks || 768);
+  console.log(`Building precompiled SWPK shards (maxRegionBlocks=${maxRegionBlocks})...`);
   const { shards, stats } = await buildPrecompiledBundles(peBytes, {
     seedEntryVas,
     hookVas: new Set([SMAC_PLAY_MOVIE_VA]),
-    maxRegionBlocks: 192,
+    maxRegionBlocks,
     maxRawShardBytes: 12 * 1024 * 1024,
     maxTotalRawBytes,
     sweepPrologues: true,

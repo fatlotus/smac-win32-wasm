@@ -2201,8 +2201,8 @@ function readMemFloat(dv, addr, op1) {
 /**
  * Execute a decoded x87 FPU instruction (`insn.op === 'X87'`).
  */
-function execX87(memory, insn) {
-  const dv = new DataView(memory.buffer);
+function execX87(memory, insn, cachedDv = null) {
+  const dv = cachedDv || new DataView(memory.buffer);
   const op1 = insn.rawOp1;
   const modrm = insn.modrm;
   const isReg = (modrm & 0xC0) === 0xC0;
@@ -2542,10 +2542,10 @@ function pop32(dv) {
  * and as a WASM fallback helper for rare/complex instructions like PUSHAD, SCAS, CMPS, X87).
  * Returns next EIP.
  */
-function execOneInstruction(memory, va, importsByIatVa = null) {
-  const u8 = new Uint8Array(memory.buffer);
-  const dv = new DataView(memory.buffer);
-  const insn = decodeInstruction(u8, va >>> 0, importsByIatVa);
+function execOneInstruction(memory, va, importsByIatVa = null, cache = null) {
+  const u8 = cache?.u8 || new Uint8Array(memory.buffer);
+  const dv = cache?.dv || new DataView(memory.buffer);
+  const insn = cache?.insn || decodeInstruction(u8, va >>> 0, importsByIatVa);
   const op = insn.op;
   const ops = insn.ops;
   let nextEip = ((va >>> 0) + insn.len) >>> 0;
@@ -3242,18 +3242,39 @@ function getGdiTextMetrics(font) {
   return tm;
 }
 
+const _measureCache = new Map();
+const _maskCache = new Map();
+const MAX_MEASURE_CACHE = 2048;
+const MAX_MASK_CACHE = 1024;
+
+function clearGdiFontCaches() {
+  _metricsCache.clear();
+  _measureCache.clear();
+  _maskCache.clear();
+}
+
 function measureGdiText(font, text) {
   const tm = getGdiTextMetrics(font);
   if (!text) return { cx: 0, cy: tm.tmHeight };
+  const cssFont = buildCssFont(font);
+  const key = `${cssFont}\0${text}`;
+  const cached = _measureCache.get(key);
+  if (cached !== undefined) {
+    _measureCache.delete(key);
+    _measureCache.set(key, cached);
+    return { cx: cached, cy: tm.tmHeight };
+  }
   const ctx = _getFontCtx(128, 64);
   if (!ctx) {
     return { cx: text.length * 8, cy: tm.tmHeight };
   }
-  ctx.font = buildCssFont(font);
-  return {
-    cx: Math.ceil(ctx.measureText(text).width),
-    cy: tm.tmHeight,
-  };
+  ctx.font = cssFont;
+  const cx = Math.ceil(ctx.measureText(text).width);
+  if (_measureCache.size >= MAX_MEASURE_CACHE) {
+    _measureCache.delete(_measureCache.keys().next().value);
+  }
+  _measureCache.set(key, cx);
+  return { cx, cy: tm.tmHeight };
 }
 
 function _decodeColorRef(colorRef, paletteRGBA) {
@@ -3268,8 +3289,8 @@ function _decodeColorRef(colorRef, paletteRGBA) {
 
 /**
  * Draw Win32 GDI text using authentic Canvas2D TrueType fonts when available
- * (loading SMAC's own Arial Narrow / Alpha Centauri .ttf faces in the browser),
- * with crisp bitmap fallback in headless Node.
+ * (with single-channel alpha mask LRU caching to avoid mobile GPU readback stalls),
+ * falling back to crisp bitmap font in headless Node.
  */
 function drawGdiText({
   u8,
@@ -3338,20 +3359,8 @@ function drawGdiText({
 
   const padX = 4;
   const padY = 4;
-  const boxW = Math.min(_scratchCanvas.width, Math.max(1, cx + padX * 2));
-  const boxH = Math.min(_scratchCanvas.height, Math.max(1, tm.tmHeight + padY * 2));
-
-  ctx.clearRect(0, 0, boxW, boxH);
-  ctx.font = buildCssFont(font);
-  ctx.textBaseline = 'alphabetic';
-  ctx.textAlign = 'left';
-  ctx.fillStyle = '#ffffff';
-  ctx.fillText(text, padX, padY + tm.tmAscent);
-  if (font?.underline) {
-    ctx.fillRect(padX, padY + tm.tmAscent + 1, Math.max(1, cx), 1);
-  }
-
   const topY = baselineY - tm.tmAscent;
+
   if (opaque) {
     const ox0 = Math.max(clipL, drawX);
     const ox1 = Math.min(clipR, drawX + cx);
@@ -3381,7 +3390,35 @@ function drawGdiText({
     }
   }
 
-  const imgData = ctx.getImageData(0, 0, boxW, boxH).data;
+  const cssFont = buildCssFont(font);
+  const maskKey = `${cssFont}\0${font?.underline ? 1 : 0}\0${text}`;
+  let mask = _maskCache.get(maskKey);
+  if (mask) {
+    _maskCache.delete(maskKey);
+    _maskCache.set(maskKey, mask);
+  } else {
+    const boxW = Math.min(_scratchCanvas.width, Math.max(1, cx + padX * 2));
+    const boxH = Math.min(_scratchCanvas.height, Math.max(1, tm.tmHeight + padY * 2));
+    ctx.clearRect(0, 0, boxW, boxH);
+    ctx.font = cssFont;
+    ctx.textBaseline = 'alphabetic';
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText(text, padX, padY + tm.tmAscent);
+    if (font?.underline) {
+      ctx.fillRect(padX, padY + tm.tmAscent + 1, Math.max(1, cx), 1);
+    }
+    const imgData = ctx.getImageData(0, 0, boxW, boxH).data;
+    const alpha = new Uint8Array(boxW * boxH);
+    for (let i = 0; i < alpha.length; i++) alpha[i] = imgData[i * 4 + 3];
+    mask = { boxW, boxH, alpha };
+    if (_maskCache.size >= MAX_MASK_CACHE) {
+      _maskCache.delete(_maskCache.keys().next().value);
+    }
+    _maskCache.set(maskKey, mask);
+  }
+
+  const { boxW, boxH, alpha } = mask;
   const fg565 = ((fg.r >> 3) << 11) | ((fg.g >> 2) << 5) | (fg.b >> 3);
   const fg565Lo = fg565 & 0xFF, fg565Hi = (fg565 >> 8) & 0xFF;
   const originX = drawX - padX;
@@ -3392,9 +3429,9 @@ function drawGdiText({
     if (py < clipT || py >= clipB) continue;
     const memRow = topDown ? py : (height - 1 - py);
     const rowOff = bufPtr + memRow * pitch;
-    const srcRowOff = sy * boxW * 4;
+    const srcRowOff = sy * boxW;
     for (let sx = 0; sx < boxW; sx++) {
-      const a = imgData[srcRowOff + sx * 4 + 3];
+      const a = alpha[srcRowOff + sx];
       if (a === 0) continue;
       const px = originX + sx;
       if (px < clipL || px >= clipR) continue;
@@ -3407,18 +3444,18 @@ function drawGdiText({
         }
       } else if (bpp === 32) {
         const off = rowOff + px * 4;
-        const alpha = a / 255;
-        const inv = 1 - alpha;
-        u8[off + 0] = Math.round(fg.b * alpha + u8[off + 0] * inv);
-        u8[off + 1] = Math.round(fg.g * alpha + u8[off + 1] * inv);
-        u8[off + 2] = Math.round(fg.r * alpha + u8[off + 2] * inv);
+        const af = a / 255;
+        const inv = 1 - af;
+        u8[off + 0] = Math.round(fg.b * af + u8[off + 0] * inv);
+        u8[off + 1] = Math.round(fg.g * af + u8[off + 1] * inv);
+        u8[off + 2] = Math.round(fg.r * af + u8[off + 2] * inv);
         u8[off + 3] = 255;
       }
     }
   }
 }
 
-return { findNearestPaletteIndex, drawBitmapText, buildCssFont, getGdiTextMetrics, measureGdiText, drawGdiText };
+return { findNearestPaletteIndex, drawBitmapText, buildCssFont, getGdiTextMetrics, clearGdiFontCaches, measureGdiText, drawGdiText };
 })();
 
 __MODS['wasm_binary.js'] = (function() {
@@ -3891,6 +3928,7 @@ class FuncEmitter {
  */
 function compileCFGToWasm(cfg, options = {}) {
   const blockDirAddr = (options.blockDirAddr ?? BLOCK_DIR_ADDR) >>> 0;
+  const emitWat = options.emitWat !== false;
   const mod = new WasmModuleBuilder();
 
   // Imported linear memory, Win32 thunk dispatcher, x87 FPU helper & instruction fallback
@@ -4152,10 +4190,10 @@ function compileCFGToWasm(cfg, options = {}) {
     'PUSHAD', 'POPAD', 'PUSHA', 'POPA',
     'SAHF', 'LAHF', 'ENTER', 'SALC', 'XLAT', 'RDTSC', 'CPUID',
     'LODSB', 'LODSW', 'LODSD',
-    'SCASB', 'SCASW', 'SCASD',
+    'SCASW', 'SCASD',
     'CMPSB', 'CMPSW', 'CMPSD',
     'STOSW', 'MOVSW',
-    'SHLD', 'SHRD', 'XADD', 'CMPXCHG', 'BSWAP',
+    'SHLD', 'XADD', 'CMPXCHG', 'BSWAP',
   ]);
 
   // Compile each CFG function chunk + build WAT documentation
@@ -4190,9 +4228,11 @@ function compileCFGToWasm(cfg, options = {}) {
   for (const fn of cfg.functions) {
     const K = fn.blocks.length;
     const e = new FuncEmitter();
-    const watLines = [];
-    watLines.push(`(func $${fn.name} (param $blk i32) (param $budget i32) (result i32)`);
-    watLines.push(`  ;; Entry VA ${hex32(fn.entryVa)}, ${K} basic blocks`);
+    const watLines = emitWat ? [] : null;
+    if (emitWat) {
+      watLines.push(`(func $${fn.name} (param $blk i32) (param $budget i32) (result i32)`);
+      watLines.push(`  ;; Entry VA ${hex32(fn.entryVa)}, ${K} basic blocks`);
+    }
 
     const emitReloadCpu = () => {
       for (let r = 0; r < 8; r++) {
@@ -4212,7 +4252,7 @@ function compileCFGToWasm(cfg, options = {}) {
 
     // Prologue: load CPU state from CPU_STATE_ADDR
     emitReloadCpu();
-    watLines.push(`  ;; Prologue: load EAX..EDI, EIP, EFLAGS from ${hex32(CPU_STATE_ADDR)}`);
+    if (emitWat) watLines.push(`  ;; Prologue: load EAX..EDI, EIP, EFLAGS from ${hex32(CPU_STATE_ADDR)}`);
 
     // Helpers for codegen inside fn
     const emitGetReg32 = (r) => e.lget(L_REG_BASE + r);
@@ -4370,7 +4410,7 @@ function compileCFGToWasm(cfg, options = {}) {
       const baseDispatchDepth = K - 1 - i;
       const baseExitDepth = K - i;
 
-      watLines.push(`  ;; --- block_${i} (${hex32(blk.startVa)}..${hex32(blk.endVa)}) ---`);
+      if (emitWat) watLines.push(`  ;; --- block_${i} (${hex32(blk.startVa)}..${hex32(blk.endVa)}) ---`);
 
       // Decrement budget & increment block counter
       e.lget(L_BUDGET).i32(1).op(OP.i32_sub).lset(L_BUDGET);
@@ -4386,7 +4426,7 @@ function compileCFGToWasm(cfg, options = {}) {
       let handledTerminator = false;
 
       for (const insn of blk.insns) {
-        watLines.push(`  ;; ${hex32(insn.va)}: ${insn.text}`);
+        if (emitWat) watLines.push(`  ;; ${hex32(insn.va)}: ${insn.text}`);
         const op = insn.op;
         const ops = insn.ops;
 
@@ -4396,7 +4436,7 @@ function compileCFGToWasm(cfg, options = {}) {
           emitReadOp(ops[1]);
           e.lset(L_TMP0);
           emitWriteOpFromTmp(ops[0], L_TMP0);
-          watLines.push(`  ;;   ${ops[0].kind === 'reg' ? REG_NAMES[ops[0].reg & 7] : 'mem'} <- src`);
+          if (emitWat) watLines.push(`  ;;   ${ops[0].kind === 'reg' ? REG_NAMES[ops[0].reg & 7] : 'mem'} <- src`);
         } else if (op === 'MOVZX') {
           emitReadOp(ops[1]);
           e.lset(L_TMP0);
@@ -4760,6 +4800,70 @@ function compileCFGToWasm(cfg, options = {}) {
           } else {
             emitOne();
           }
+        } else if (op === 'SCASB') {
+          // step = DF ? -1 : 1
+          e.lget(L_EFLAGS).i32(0x400).op(OP.i32_and)
+            .if_(VALTYPE.i32).i32(-1).else_().i32(1).end().lset(L_TMP0);
+
+          const emitScanOne = () => {
+            // b = safe_load8(edi); a = eax & 0xFF; res = (a - b) & 0xFF
+            e.lget(L_EDI).call(fnSafeLoad8).lset(L_TMP1);
+            e.lget(L_EAX).i32(0xFF).op(OP.i32_and).lget(L_TMP1).op(OP.i32_sub).i32(0xFF).op(OP.i32_and).lset(L_TMP2);
+            e.lget(L_EAX).i32(0xFF).op(OP.i32_and).lget(L_TMP1).lget(L_TMP2).lget(L_EFLAGS);
+            emitFlagsSub(8);
+            e.lset(L_EFLAGS);
+            e.lget(L_EDI).lget(L_TMP0).op(OP.i32_add).lset(L_EDI);
+          };
+
+          if (insn.rep) {
+            e.block().loop();
+            e.lget(L_ECX).op(OP.i32_eqz).brIf(1);
+            emitScanOne();
+            e.lget(L_ECX).i32(1).op(OP.i32_sub).lset(L_ECX);
+            if (insn.rep === 'repne') {
+              // Stop when ZF == 1
+              e.lget(L_EFLAGS).i32(0x40).op(OP.i32_and).brIf(1);
+            } else {
+              // Stop when ZF == 0
+              e.lget(L_EFLAGS).i32(0x40).op(OP.i32_and).op(OP.i32_eqz).brIf(1);
+            }
+            e.br(0);
+            e.end().end();
+          } else {
+            emitScanOne();
+          }
+        } else if (op === 'SHRD') {
+          const size = ops[0].size;
+          emitReadOp(ops[0]);
+          maskVal(size);
+          e.lset(L_TMP0); // dst
+          emitReadOp(ops[1]);
+          maskVal(size);
+          e.lset(L_TMP1); // src
+          emitReadOp(ops[2]);
+          e.i32(31).op(OP.i32_and).lset(L_TMP2); // cnt
+          e.lget(L_TMP2).i32(0).op(OP.i32_ne).if_();
+          if (size === 32) {
+            // (dst >>> cnt) | (src << (32 - cnt))  (cnt is 1..31)
+            e.lget(L_TMP0).lget(L_TMP2).op(OP.i32_shr_u)
+              .lget(L_TMP1).i32(32).lget(L_TMP2).op(OP.i32_sub).op(OP.i32_shl)
+              .op(OP.i32_or)
+              .ltee(L_TMP0).lget(L_EFLAGS);
+            emitFlagsLogic(32);
+            e.lset(L_EFLAGS);
+            emitWriteOpFromTmp(ops[0], L_TMP0);
+          } else {
+            // For 16-bit, handle cnt >= 16 gracefully via safe mask match with x86_interp.js
+            e.lget(L_TMP0).lget(L_TMP2).op(OP.i32_shr_u)
+              .lget(L_TMP1).i32(16).lget(L_TMP2).op(OP.i32_sub).op(OP.i32_shl)
+              .op(OP.i32_or)
+              .i32(0xFFFF).op(OP.i32_and)
+              .ltee(L_TMP0).lget(L_EFLAGS);
+            emitFlagsLogic(16);
+            e.lset(L_EFLAGS);
+            emitWriteOpFromTmp(ops[0], L_TMP0);
+          }
+          e.end();
         } else if (op === 'JMP') {
           if (blk.termKind === 'jmp') {
             const targetBlk = cfg.blockByVa.get(blk.jumpTargetVa);
@@ -4934,8 +5038,10 @@ function compileCFGToWasm(cfg, options = {}) {
     emitFlushCpu();
     e.lget(L_BUDGET);
 
-    watLines.push(`  ;; Epilogue: flush registers & return remaining budget`);
-    watLines.push(`)`);
+    if (emitWat) {
+      watLines.push(`  ;; Epilogue: flush registers & return remaining budget`);
+      watLines.push(`)`);
+    }
 
     const funcIdx = mod.addFunction(
       [VALTYPE.i32, VALTYPE.i32],
@@ -4944,13 +5050,15 @@ function compileCFGToWasm(cfg, options = {}) {
       e.w.toUint8Array(),
     );
     compiledFuncIndices.push(funcIdx);
-    watByFunction.push({
-      id: fn.id,
-      name: fn.name,
-      entryVa: fn.entryVa,
-      blockCount: fn.blocks.length,
-      wat: watLines.join('\n'),
-    });
+    if (emitWat) {
+      watByFunction.push({
+        id: fn.id,
+        name: fn.name,
+        entryVa: fn.entryVa,
+        blockCount: fn.blocks.length,
+        wat: watLines.join('\n'),
+      });
+    }
   }
 
   // Table for call_indirect over compiled guest functions
@@ -5046,20 +5154,22 @@ function compileCFGToWasm(cfg, options = {}) {
   mod.addExport('run_slice', 0x00, fnRunSlice);
 
   const wasmBytes = mod.build();
-  const headerWat = [
-    `(module`,
-    `  (import "env" "memory" (memory ${INITIAL_WASM_PAGES} ${MAX_WASM_PAGES}))`,
-    `  (import "env" "win32_thunk" (func $win32_thunk (param i32) (result i32)))`,
-    `  (import "env" "x87_exec" (func $x87_exec (param i32) (result i32)))`,
-    `  (import "env" "interp_one" (func $interp_one (param i32) (result i32)))`,
-    `  ;; Block Directory: ${blockDirCount} entries at ${hex32(blockDirAddr)}`,
-    `  ;; Functions lifted: ${cfg.functions.length}, Instructions: ${cfg.insnCount}`,
-    ``,
-    ...watByFunction.map((f) => f.wat),
-    ``,
-    `  (export "run_slice" (func $run_slice))`,
-    `)`,
-  ].join('\n');
+  const headerWat = emitWat
+    ? [
+        `(module`,
+        `  (import "env" "memory" (memory ${INITIAL_WASM_PAGES} ${MAX_WASM_PAGES}))`,
+        `  (import "env" "win32_thunk" (func $win32_thunk (param i32) (result i32)))`,
+        `  (import "env" "x87_exec" (func $x87_exec (param i32) (result i32)))`,
+        `  (import "env" "interp_one" (func $interp_one (param i32) (result i32)))`,
+        `  ;; Block Directory: ${blockDirCount} entries at ${hex32(blockDirAddr)}`,
+        `  ;; Functions lifted: ${cfg.functions.length}, Instructions: ${cfg.insnCount}`,
+        ``,
+        ...watByFunction.map((f) => f.wat),
+        ``,
+        `  (export "run_slice" (func $run_slice))`,
+        `)`,
+      ].join('\n')
+    : '';
 
   return {
     wasmBytes,
@@ -5125,14 +5235,19 @@ function createDefaultPaletteRGBA() {
 }
 
 class Win32Runtime {
-  constructor({ memory, pe, fsProvider = null, onPresent = null, onDebugPrint = null, onVfsWrite = null, onVfsDelete = null }) {
+  constructor({ memory, pe, fsProvider = null, onPresent = null, onDebugPrint = null, onVfsWrite = null, onVfsDelete = null, traceEnabled = true }) {
     this.memory = memory;
+    this._buf = null;
+    this._u8 = null;
+    this._dv = null;
+    this._u32 = null;
     this.pe = pe;
     this.fsProvider = fsProvider;
     this.onPresent = onPresent;
     this.onDebugPrint = onDebugPrint;
     this.onVfsWrite = onVfsWrite;
     this.onVfsDelete = onVfsDelete;
+    this.traceEnabled = traceEnabled !== false;
     this.wasmExports = null;
     this.execEngine = null;
 
@@ -5222,12 +5337,29 @@ class Win32Runtime {
     this.execEngine = engine;
   }
 
+  _syncViews() {
+    const buf = this.memory.buffer;
+    if (this._buf !== buf) {
+      this._buf = buf;
+      this._u8 = new Uint8Array(buf);
+      this._dv = new DataView(buf);
+      this._u32 = new Uint32Array(buf);
+    }
+  }
+
   get u8() {
-    return new Uint8Array(this.memory.buffer);
+    this._syncViews();
+    return this._u8;
   }
 
   get dv() {
-    return new DataView(this.memory.buffer);
+    this._syncViews();
+    return this._dv;
+  }
+
+  get u32() {
+    this._syncViews();
+    return this._u32;
   }
 
   ensureCapacity(endAddr) {
@@ -5235,6 +5367,7 @@ class Win32Runtime {
     if (endAddr <= currentBytes) return;
     const neededPages = Math.ceil((endAddr - currentBytes) / WASM_PAGE_SIZE);
     this.memory.grow(neededPages);
+    this._syncViews();
   }
 
   alloc(size, align = 16) {
@@ -5277,38 +5410,41 @@ class Win32Runtime {
   }
 
   readArg(n) {
-    const esp = this.dv.getUint32(CPU_STATE_ADDR + CPU_OFF.ESP, true);
+    const u32 = this.u32;
+    const esp = u32[(CPU_STATE_ADDR + CPU_OFF.ESP) >>> 2];
     const addr = (esp + 4 + n * 4) >>> 0;
-    if (addr + 4 > this.memory.buffer.byteLength) return 0;
-    return this.dv.getUint32(addr, true);
+    if (addr + 4 > this._buf.byteLength) return 0;
+    return (addr & 3) === 0 ? u32[addr >>> 2] : this._dv.getUint32(addr, true);
   }
 
   getReg(off) {
-    return this.dv.getUint32(CPU_STATE_ADDR + off, true);
+    return this.u32[(CPU_STATE_ADDR + off) >>> 2];
   }
 
   setReg(off, val) {
-    this.dv.setUint32(CPU_STATE_ADDR + off, val >>> 0, true);
+    this.u32[(CPU_STATE_ADDR + off) >>> 2] = val >>> 0;
   }
 
   // Standard __stdcall return: pop return VA, clean argCount * 4 bytes, write EAX & EIP
   returnStdcall(argCount, retVal) {
-    const dv = this.dv;
-    const esp = dv.getUint32(CPU_STATE_ADDR + CPU_OFF.ESP, true);
-    const retVa = dv.getUint32(esp, true);
-    dv.setUint32(CPU_STATE_ADDR + CPU_OFF.EAX, retVal >>> 0, true);
-    dv.setUint32(CPU_STATE_ADDR + CPU_OFF.ESP, (esp + 4 + argCount * 4) >>> 0, true);
-    dv.setUint32(CPU_STATE_ADDR + CPU_OFF.EIP, retVa >>> 0, true);
+    const u32 = this.u32;
+    const base = CPU_STATE_ADDR >>> 2;
+    const esp = u32[base + (CPU_OFF.ESP >>> 2)];
+    const retVa = (esp & 3) === 0 ? u32[esp >>> 2] : this._dv.getUint32(esp, true);
+    u32[base + (CPU_OFF.EAX >>> 2)] = retVal >>> 0;
+    u32[base + (CPU_OFF.ESP >>> 2)] = (esp + 4 + argCount * 4) >>> 0;
+    u32[base + (CPU_OFF.EIP >>> 2)] = retVa >>> 0;
     return CPU_STATUS.RUNNING;
   }
 
   returnCdecl(retVal) {
-    const dv = this.dv;
-    const esp = dv.getUint32(CPU_STATE_ADDR + CPU_OFF.ESP, true);
-    const retVa = dv.getUint32(esp, true);
-    dv.setUint32(CPU_STATE_ADDR + CPU_OFF.EAX, retVal >>> 0, true);
-    dv.setUint32(CPU_STATE_ADDR + CPU_OFF.ESP, (esp + 4) >>> 0, true);
-    dv.setUint32(CPU_STATE_ADDR + CPU_OFF.EIP, retVa >>> 0, true);
+    const u32 = this.u32;
+    const base = CPU_STATE_ADDR >>> 2;
+    const esp = u32[base + (CPU_OFF.ESP >>> 2)];
+    const retVa = (esp & 3) === 0 ? u32[esp >>> 2] : this._dv.getUint32(esp, true);
+    u32[base + (CPU_OFF.EAX >>> 2)] = retVal >>> 0;
+    u32[base + (CPU_OFF.ESP >>> 2)] = (esp + 4) >>> 0;
+    u32[base + (CPU_OFF.EIP >>> 2)] = retVa >>> 0;
     return CPU_STATUS.RUNNING;
   }
 
@@ -6165,6 +6301,10 @@ class Win32Runtime {
     if (!entry) {
       this.setReg(CPU_OFF.LAST_FAULT_VA, va);
       return CPU_STATUS.UNMAPPED_EIP;
+    }
+
+    if (!this.traceEnabled) {
+      return entry.handler(this);
     }
 
     const arg0 = this.readArg(0);
@@ -8019,11 +8159,16 @@ const { execOneInstruction } = __MODS['x86_interp.js'];
  * Demand-driven WASM region JIT + precompiled SWPK loader + `_SELFMOD` interpreter engine.
  */
 class WasmJitEngine {
-  constructor({ pe, memory, runtime, maxRegionBlocks = 192, hooks = null, hookVas = null }) {
+  constructor({ pe, memory, runtime, maxRegionBlocks = 768, hooks = null, hookVas = null }) {
     this.pe = pe;
     this.memory = memory;
+    this._buf = null;
+    this._u8 = null;
+    this._dv = null;
+    this._u32 = null;
     this.runtime = runtime;
     this.maxRegionBlocks = maxRegionBlocks;
+    this.decodedCache = new Map();
 
     this.hooks = new Map();
     if (hooks instanceof Map) {
@@ -8072,6 +8217,8 @@ class WasmJitEngine {
       totalCompileMs: 0,
     };
 
+    const interpCacheArg = { insn: null, u8: null, dv: null };
+
     // Cached imports object shared by all compiled regions
     this.wasmImports = {
       env: {
@@ -8079,17 +8226,43 @@ class WasmJitEngine {
         win32_thunk: (thunkVa) => this.runtime.dispatchThunk(thunkVa >>> 0),
         x87_exec: (va) => {
           this.stats.x87Calls++;
-          const u8 = new Uint8Array(this.memory.buffer);
-          const insn = decodeInstruction(u8, va >>> 0, this.pe.importsByIatVa);
-          if (insn.op === 'X87') execX87(this.memory, insn);
+          const u = va >>> 0;
+          this._syncViews();
+          let insn = this.decodedCache.get(u);
+          if (!insn) {
+            insn = decodeInstruction(this._u8, u, this.pe.importsByIatVa);
+            if (!this.isWritableExecVa(u)) this.decodedCache.set(u, insn);
+          }
+          if (insn.op === 'X87') execX87(this.memory, insn, this._dv);
           return 0;
         },
         interp_one: (va) => {
           this.stats.interpCalls++;
-          return execOneInstruction(this.memory, va >>> 0, this.pe.importsByIatVa);
+          const u = va >>> 0;
+          this._syncViews();
+          const isWritable = this.isWritableExecVa(u);
+          let insn = isWritable ? null : this.decodedCache.get(u);
+          if (!insn) {
+            insn = decodeInstruction(this._u8, u, this.pe.importsByIatVa);
+            if (!isWritable) this.decodedCache.set(u, insn);
+          }
+          interpCacheArg.insn = insn;
+          interpCacheArg.u8 = this._u8;
+          interpCacheArg.dv = this._dv;
+          return execOneInstruction(this.memory, u, this.pe.importsByIatVa, interpCacheArg);
         },
       },
     };
+  }
+
+  _syncViews() {
+    const buf = this.memory.buffer;
+    if (this._buf !== buf) {
+      this._buf = buf;
+      this._u8 = new Uint8Array(buf);
+      this._dv = new DataView(buf);
+      this._u32 = new Uint32Array(buf);
+    }
   }
 
   registerHook(va, fn) {
@@ -8159,8 +8332,8 @@ class WasmJitEngine {
 
   compileRegion(entryVa) {
     const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    const u8 = new Uint8Array(this.memory.buffer);
-    const cfg = recoverCFG(this.pe, u8, {
+    this._syncViews();
+    const cfg = recoverCFG(this.pe, this._u8, {
       entryRoots: [entryVa >>> 0],
       maxBlocks: this.maxRegionBlocks,
       skipCallbackScan: true,
@@ -8171,7 +8344,7 @@ class WasmJitEngine {
 
     const dirBytes = Math.max(12, cfg.blocks.length * 12);
     const blockDirAddr = this._allocBlockDir(dirBytes);
-    const compiled = compileCFGToWasm(cfg, { blockDirAddr });
+    const compiled = compileCFGToWasm(cfg, { blockDirAddr, emitWat: false });
 
     let instance;
     try {
@@ -8213,26 +8386,42 @@ class WasmJitEngine {
   }
 
   /**
-   * Execute guest code up to `maxBlocks` basic blocks / interpreter steps.
+   * Execute guest code up to `maxBlocks` basic blocks / interpreter steps,
+   * optionally stopping cleanly once `performance.now() >= deadlineMs`.
    * Returns CPU_STATUS code.
    */
-  runSlice(maxBlocks = 2000000) {
+  runSlice(maxBlocks = 2000000, deadlineMs = 0) {
     let budget = maxBlocks | 0;
-    let dv = new DataView(this.memory.buffer);
-    let status = dv.getUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, true);
+    this._syncViews();
+    const hasDeadline = deadlineMs > 0;
+    const nowFn = hasDeadline ? (typeof performance !== 'undefined' ? () => performance.now() : () => Date.now()) : null;
+    const cpuBase = CPU_STATE_ADDR >>> 2;
+    const iEip = cpuBase + (CPU_OFF.EIP >>> 2);
+    const iEax = cpuBase + (CPU_OFF.EAX >>> 2);
+    const iStatus = cpuBase + (CPU_OFF.STATUS >>> 2);
+    const iExit = cpuBase + (CPU_OFF.EXIT_CODE >>> 2);
+    const iFault = cpuBase + (CPU_OFF.LAST_FAULT_VA >>> 2);
+    const iBlocks = cpuBase + (CPU_OFF.BLOCKS_EXECUTED >>> 2);
+
+    let status = this._u32[iStatus];
+    let dispatchCount = 0;
 
     while (status === CPU_STATUS.RUNNING && budget > 0) {
-      const eip = dv.getUint32(CPU_STATE_ADDR + CPU_OFF.EIP, true);
+      if (hasDeadline && (dispatchCount & 63) === 0 && dispatchCount > 0 && nowFn() >= deadlineMs) {
+        break;
+      }
+      dispatchCount++;
+
+      const eip = this._u32[iEip];
 
       // Sentinel returns
       if (eip === CALLBACK_RET_VA) {
-        dv.setUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, CPU_STATUS.CALLBACK_DONE, true);
+        this._u32[iStatus] = CPU_STATUS.CALLBACK_DONE;
         return CPU_STATUS.CALLBACK_DONE;
       }
       if (eip === ENTRY_RET_VA) {
-        const eax = dv.getUint32(CPU_STATE_ADDR + CPU_OFF.EAX, true);
-        dv.setUint32(CPU_STATE_ADDR + CPU_OFF.EXIT_CODE, eax, true);
-        dv.setUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, CPU_STATUS.HALTED, true);
+        this._u32[iExit] = this._u32[iEax];
+        this._u32[iStatus] = CPU_STATUS.HALTED;
         return CPU_STATUS.HALTED;
       }
 
@@ -8241,11 +8430,11 @@ class WasmJitEngine {
       if (hookFn) {
         this.stats.hookCalls++;
         status = hookFn(this.runtime, this);
-        dv = new DataView(this.memory.buffer);
+        this._syncViews();
         if (status === undefined || status === null) {
-          status = dv.getUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, true);
+          status = this._u32[iStatus];
         } else {
-          dv.setUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, status, true);
+          this._u32[iStatus] = status;
         }
         budget--;
         continue;
@@ -8254,8 +8443,8 @@ class WasmJitEngine {
       // Win32 / COM thunk space
       if (eip >= THUNK_BASE && eip < THUNK_END) {
         status = this.runtime.dispatchThunk(eip);
-        dv = new DataView(this.memory.buffer);
-        dv.setUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, status, true);
+        this._syncViews();
+        this._u32[iStatus] = status;
         budget--;
         continue;
       }
@@ -8265,10 +8454,10 @@ class WasmJitEngine {
         let cur = eip;
         while (status === CPU_STATUS.RUNNING && budget > 0 && this.isWritableExecVa(cur)) {
           cur = execOneInstruction(this.memory, cur, this.pe.importsByIatVa);
-          dv = new DataView(this.memory.buffer);
+          this._syncViews();
           this.stats.selfModSteps++;
           budget--;
-          status = dv.getUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, true);
+          status = this._u32[iStatus];
           if (cur === CALLBACK_RET_VA || cur === ENTRY_RET_VA || this.hooks.has(cur) || (cur >= THUNK_BASE && cur < THUNK_END)) {
             break;
           }
@@ -8280,17 +8469,17 @@ class WasmJitEngine {
       let region = this.blockToRegion.get(eip);
       if (!region) {
         if (!this.isExecutableVa(eip)) {
-          dv.setUint32(CPU_STATE_ADDR + CPU_OFF.LAST_FAULT_VA, eip, true);
-          dv.setUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, CPU_STATUS.UNMAPPED_EIP, true);
+          this._u32[iFault] = eip;
+          this._u32[iStatus] = CPU_STATUS.UNMAPPED_EIP;
           return CPU_STATUS.UNMAPPED_EIP;
         }
         region = this.compileRegion(eip);
-        dv = new DataView(this.memory.buffer);
+        this._syncViews();
         if (!region) {
           execOneInstruction(this.memory, eip, this.pe.importsByIatVa);
-          dv = new DataView(this.memory.buffer);
+          this._syncViews();
           budget--;
-          status = dv.getUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, true);
+          status = this._u32[iStatus];
           continue;
         }
       } else if (region.precompiled) {
@@ -8305,12 +8494,12 @@ class WasmJitEngine {
               this.runtime.onDebugPrint(`[AOT] instantiate failed @ 0x${(region.entryVa >>> 0).toString(16)}: ${err.message}`);
             }
             region = this.compileRegion(eip);
-            dv = new DataView(this.memory.buffer);
+            this._syncViews();
             if (!region) {
               execOneInstruction(this.memory, eip, this.pe.importsByIatVa);
-              dv = new DataView(this.memory.buffer);
+              this._syncViews();
               budget--;
-              status = dv.getUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, true);
+              status = this._u32[iStatus];
               continue;
             }
           }
@@ -8319,18 +8508,19 @@ class WasmJitEngine {
       }
 
       this.stats.regionDispatches++;
-      const blocksBefore = dv.getUint32(CPU_STATE_ADDR + CPU_OFF.BLOCKS_EXECUTED, true);
-      status = region.instance.exports.run_slice(budget);
-      dv = new DataView(this.memory.buffer);
-      const blocksAfter = dv.getUint32(CPU_STATE_ADDR + CPU_OFF.BLOCKS_EXECUTED, true);
+      const blocksBefore = this._u32[iBlocks];
+      const stepBudget = hasDeadline && budget > 50000 ? 50000 : budget;
+      status = region.instance.exports.run_slice(stepBudget);
+      this._syncViews();
+      const blocksAfter = this._u32[iBlocks];
       const consumed = (blocksAfter - blocksBefore) >>> 0;
       budget -= consumed > 0 ? consumed : 1;
 
       if (status === CPU_STATUS.UNMAPPED_EIP) {
-        const nextEip = dv.getUint32(CPU_STATE_ADDR + CPU_OFF.EIP, true);
+        const nextEip = this._u32[iEip];
         if (this.isExecutableVa(nextEip) || this.hooks.has(nextEip) || nextEip === CALLBACK_RET_VA || nextEip === ENTRY_RET_VA || (nextEip >= THUNK_BASE && nextEip < THUNK_END)) {
           status = CPU_STATUS.RUNNING;
-          dv.setUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, CPU_STATUS.RUNNING, true);
+          this._u32[iStatus] = CPU_STATUS.RUNNING;
         } else {
           return CPU_STATUS.UNMAPPED_EIP;
         }
@@ -8343,6 +8533,7 @@ class WasmJitEngine {
   reset() {
     this.dirCursor = BLOCK_DIR_ADDR;
     this.blockToRegion.clear();
+    this.decodedCache.clear();
     this.regions = [];
     let precompiledWasmBytes = 0;
     for (const r of this.precompiledRegions) {
@@ -8457,8 +8648,9 @@ void main() {
 }`;
 
 class WebGLPresenter {
-  constructor(canvas) {
+  constructor(canvas, options = {}) {
     this.canvas = canvas;
+    this.preserveDrawingBuffer = options.preserveDrawingBuffer !== false;
     this.isWebGL2 = false;
     this.gl = null;
     this.nearest = true;
@@ -8481,11 +8673,12 @@ class WebGLPresenter {
   }
 
   _initGL() {
-    let gl = this.canvas.getContext('webgl2', { antialias: false, alpha: false, preserveDrawingBuffer: true });
+    const ctxOpts = { antialias: false, alpha: false, preserveDrawingBuffer: this.preserveDrawingBuffer };
+    let gl = this.canvas.getContext('webgl2', ctxOpts);
     if (gl) {
       this.isWebGL2 = true;
     } else {
-      gl = this.canvas.getContext('webgl', { antialias: false, alpha: false, preserveDrawingBuffer: true });
+      gl = this.canvas.getContext('webgl', ctxOpts);
       this.isWebGL2 = false;
     }
     if (!gl) {
@@ -8519,6 +8712,10 @@ class WebGLPresenter {
     this.uMode = gl.getUniformLocation(prog, 'u_mode');
     this.uScanlines = gl.getUniformLocation(prog, 'u_scanlines');
     this.uRes = gl.getUniformLocation(prog, 'u_res');
+
+    gl.useProgram(prog);
+    gl.uniform1i(this.uFb, 0);
+    gl.uniform1i(this.uPal, 1);
 
     this.fbTex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, this.fbTex);
@@ -8704,6 +8901,7 @@ async function createSmacSession(peBytes, options = {}) {
     onDebugPrint: options.onDebugPrint,
     onVfsWrite: options.onVfsWrite,
     onVfsDelete: options.onVfsDelete,
+    traceEnabled: options.traceEnabled !== false,
   });
 
   if (options.vfsFiles) {
@@ -8742,7 +8940,7 @@ async function createSmacSession(peBytes, options = {}) {
       pe: transpiled.pe,
       memory,
       runtime,
-      maxRegionBlocks: options.maxRegionBlocks || 192,
+      maxRegionBlocks: options.maxRegionBlocks || 768,
       hooks,
     });
     if (Array.isArray(options.precompiledBundles)) {
@@ -8813,19 +9011,19 @@ async function createSmacSession(peBytes, options = {}) {
     };
   };
 
-  const runSlice = (maxBlocks = 2000000) => {
-    const dv = new DataView(memory.buffer);
-    const curStatus = dv.getUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, true);
-    if (curStatus === CPU_STATUS.YIELD_FRAME) {
-      dv.setUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, CPU_STATUS.RUNNING, true);
+  const runSlice = (maxBlocks = 2000000, deadlineMs = 0) => {
+    const u32 = runtime.u32;
+    const iStatus = (CPU_STATE_ADDR + CPU_OFF.STATUS) >>> 2;
+    if (u32[iStatus] === CPU_STATUS.YIELD_FRAME) {
+      u32[iStatus] = CPU_STATUS.RUNNING;
     }
-    if (jitEngine) return jitEngine.runSlice(maxBlocks | 0);
+    if (jitEngine) return jitEngine.runSlice(maxBlocks | 0, deadlineMs);
     return instance.exports.run_slice(maxBlocks | 0);
   };
 
-  const runFrame = (maxBlocks = 2000000) => {
+  const runFrame = (maxBlocks = 2000000, deadlineMs = 0) => {
     runtime.tickTimers();
-    return runSlice(maxBlocks);
+    return runSlice(maxBlocks, deadlineMs);
   };
 
   const stepBlock = () => runSlice(1);

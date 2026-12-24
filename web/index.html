@@ -232,6 +232,7 @@
     import {
       CPU_STATUS,
       WebGLPresenter,
+      clearGdiFontCaches,
       createLocalStorageSaveStore,
       createSmacSession,
       createTouchInputController,
@@ -248,7 +249,7 @@
     const movieHint = el('movieHint');
     const touchHoldRing = el('touchHoldRing');
 
-    const presenter = new WebGLPresenter(canvas);
+    const presenter = new WebGLPresenter(canvas, { preserveDrawingBuffer: false });
     const saveStore = createLocalStorageSaveStore();
 
     let session = null;
@@ -382,7 +383,10 @@
           // ignore
         }
       }
-      if (loads.length) await Promise.allSettled(loads);
+      if (loads.length) {
+        await Promise.allSettled(loads);
+        clearGdiFontCaches();
+      }
     }
 
     async function launchGame(localExeBytes = null) {
@@ -477,25 +481,33 @@
         },
       };
 
+      let pendingFrame = null;
       session = await createSmacSession(exeBytes, {
         useJit: true,
-        maxRegionBlocks: 192,
+        traceEnabled: false,
+        maxRegionBlocks: 768,
         precompiledBundles,
         fsProvider,
         vfsFiles,
         onVfsWrite: (rel, bytes) => saveStore.saveFile(rel, bytes),
         onVfsDelete: (rel) => saveStore.deleteFile(rel),
         onPlayMovie: (movieName) => playMovieOverlay(movieName),
-        onPresent: (frame, memU8) => {
+        onPresent: (frame) => {
           lastFrameW = frame.width;
           lastFrameH = frame.height;
-          if (canvas.width !== frame.width || canvas.height !== frame.height) {
-            canvas.width = frame.width;
-            canvas.height = frame.height;
-          }
-          presenter.present(memU8, frame);
+          pendingFrame = frame;
         },
       });
+      window.__flushPendingFrame = () => {
+        if (!pendingFrame || !session) return;
+        const frame = pendingFrame;
+        pendingFrame = null;
+        if (canvas.width !== frame.width || canvas.height !== frame.height) {
+          canvas.width = frame.width;
+          canvas.height = frame.height;
+        }
+        presenter.present(session.getMemoryU8(), frame);
+      };
 
       showGame();
       running = true;
@@ -507,14 +519,14 @@
       rafId = requestAnimationFrame(() => {
         if (!running || !session || movieActive) return;
         const isBooting = session.runtime.frameCount < 14;
-        const wallCapMs = isBooting ? 45 : 14;
-        const sliceBudget = isBooting ? 3000000 : 1200000;
-        const tStart = performance.now();
+        const wallCapMs = isBooting ? 24 : 10;
+        const sliceBudget = 120000;
+        const deadline = performance.now() + wallCapMs;
         let st = CPU_STATUS.RUNNING;
         let iters = 0;
-        while (iters < 24 && !movieActive) {
+        while (iters < 32 && !movieActive) {
           const fcBefore = session.runtime.frameCount;
-          st = session.runFrame(sliceBudget);
+          st = session.runFrame(sliceBudget, deadline);
           iters++;
           if (st === CPU_STATUS.HALTED || st === CPU_STATUS.UNMAPPED_EIP || st === CPU_STATUS.UNIMPLEMENTED_OP) {
             break;
@@ -523,8 +535,9 @@
           if (st === CPU_STATUS.YIELD_FRAME && (fcChanged || (!isBooting && session.runtime.msgQueue.length === 0))) {
             break;
           }
-          if (performance.now() - tStart >= wallCapMs) break;
+          if (performance.now() >= deadline) break;
         }
+        window.__flushPendingFrame?.();
         if (movieActive) return;
         if (st === CPU_STATUS.HALTED || st === CPU_STATUS.UNMAPPED_EIP || st === CPU_STATUS.UNIMPLEMENTED_OP) {
           running = false;

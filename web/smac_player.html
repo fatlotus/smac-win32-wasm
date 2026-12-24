@@ -114,7 +114,7 @@
   </main>
 
   <script type="module">
-    import { CPU_STATUS, WebGLPresenter, createSmacSession } from '../src/index.js';
+    import { CPU_STATUS, WebGLPresenter, clearGdiFontCaches, createSmacSession } from '../src/index.js';
 
     const el = (id) => document.getElementById(id);
     const canvas = el('glCanvas');
@@ -203,6 +203,7 @@
         if (loads.length) {
           const results = await Promise.allSettled(loads);
           const okCount = results.filter((r) => r.status === 'fulfilled').length;
+          clearGdiFontCaches();
           logDebug(`Loaded ${okCount}/${loads.length} SMAC TrueType font face(s).`);
         }
       }
