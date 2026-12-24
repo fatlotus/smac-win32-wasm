@@ -5098,6 +5098,7 @@ const WM = {
   LBUTTONUP: 0x0202,
   RBUTTONDOWN: 0x0204,
   RBUTTONUP: 0x0205,
+  MOUSEWHEEL: 0x020A,
 };
 
 const DEFAULT_ALPHA_CENTAURI_INI = `[Alpha Centauri]
@@ -5453,6 +5454,14 @@ class Win32Runtime {
       this.keyState[0x02] = down ? 0x80 : 0;
       this.pushMessage(down ? WM.RBUTTONDOWN : WM.RBUTTONUP, down ? 2 : 0, lParam);
     }
+  }
+
+  pushMouseWheel(delta, x, y, buttons = 0) {
+    this.mouseX = x | 0;
+    this.mouseY = y | 0;
+    const wParam = ((((delta | 0) & 0xFFFF) << 16) | (buttons & 0xFFFF)) >>> 0;
+    const lParam = (((this.mouseY & 0xFFFF) << 16) | (this.mouseX & 0xFFFF)) >>> 0;
+    this.pushMessage(WM.MOUSEWHEEL, wParam, lParam);
   }
 
   pushKey(vk, down) {
@@ -8837,7 +8846,7 @@ async function createSmacSession(peBytes, options = {}) {
   };
 }
 
-return { ...__MODS['memory_layout.js'], ...__MODS['pe32.js'], ...__MODS['x86_decoder.js'], ...__MODS['x87_fpu.js'], ...__MODS['x86_interp.js'], ...__MODS['gdi_font.js'], ...__MODS['jit_engine.js'], ...__MODS['aot_bundle.js'], ...__MODS['save_storage.js'], ...__MODS['cinematics.js'], ...__MODS['wasm_binary.js'], ...__MODS['wasm_codegen.js'], ...__MODS['win32_runtime.js'], ...__MODS['webgl_renderer.js'], createSmacSession, transpilePE };
+return { ...__MODS['memory_layout.js'], ...__MODS['pe32.js'], ...__MODS['x86_decoder.js'], ...__MODS['x87_fpu.js'], ...__MODS['x86_interp.js'], ...__MODS['gdi_font.js'], ...__MODS['jit_engine.js'], ...__MODS['aot_bundle.js'], ...__MODS['save_storage.js'], ...__MODS['cinematics.js'], ...__MODS['touch_input.js'], ...__MODS['wasm_binary.js'], ...__MODS['wasm_codegen.js'], ...__MODS['win32_runtime.js'], ...__MODS['webgl_renderer.js'], createSmacSession, transpilePE };
 })();
 
 window.SmacTranspiler = __MODS['index.js'];

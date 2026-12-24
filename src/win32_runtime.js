@@ -25,6 +25,7 @@ export const WM = {
   LBUTTONUP: 0x0202,
   RBUTTONDOWN: 0x0204,
   RBUTTONUP: 0x0205,
+  MOUSEWHEEL: 0x020A,
 };
 
 export const DEFAULT_ALPHA_CENTAURI_INI = `[Alpha Centauri]
@@ -380,6 +381,14 @@ export class Win32Runtime {
       this.keyState[0x02] = down ? 0x80 : 0;
       this.pushMessage(down ? WM.RBUTTONDOWN : WM.RBUTTONUP, down ? 2 : 0, lParam);
     }
+  }
+
+  pushMouseWheel(delta, x, y, buttons = 0) {
+    this.mouseX = x | 0;
+    this.mouseY = y | 0;
+    const wParam = ((((delta | 0) & 0xFFFF) << 16) | (buttons & 0xFFFF)) >>> 0;
+    const lParam = (((this.mouseY & 0xFFFF) << 16) | (this.mouseX & 0xFFFF)) >>> 0;
+    this.pushMessage(WM.MOUSEWHEEL, wParam, lParam);
   }
 
   pushKey(vk, down) {

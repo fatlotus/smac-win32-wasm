@@ -31,6 +31,7 @@ export * from './jit_engine.js';
 export * from './aot_bundle.js';
 export * from './save_storage.js';
 export * from './cinematics.js';
+export * from './touch_input.js';
 export * from './wasm_binary.js';
 export * from './wasm_codegen.js';
 export * from './win32_runtime.js';

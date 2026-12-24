@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
   <title>Sid Meier's Alpha Centauri</title>
   <link rel="icon" href="data:," />
   <style>
@@ -12,20 +12,56 @@
       padding: 0;
       width: 100vw;
       height: 100vh;
+      height: 100dvh;
       overflow: hidden;
+      overscroll-behavior: none;
       background: #000;
       color: #dbeafe;
+      -webkit-user-select: none;
+      user-select: none;
+      -webkit-touch-callout: none;
       font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     }
     #glCanvas {
       width: 100vw;
       height: 100vh;
+      height: 100dvh;
       display: block;
       object-fit: contain;
       image-rendering: pixelated;
       outline: none;
       touch-action: none;
+      -webkit-user-select: none;
+      user-select: none;
+      -webkit-touch-callout: none;
       background: #000;
+    }
+    #touchHoldRing {
+      position: fixed;
+      width: 52px;
+      height: 52px;
+      margin-left: -26px;
+      margin-top: -26px;
+      border-radius: 999px;
+      border: 2px solid rgba(56, 189, 248, 0.85);
+      background: rgba(56, 189, 248, 0.14);
+      box-shadow: 0 0 18px rgba(56, 189, 248, 0.45);
+      pointer-events: none;
+      z-index: 25;
+      transform: scale(0.72);
+      opacity: 0;
+      transition: transform 320ms ease-out, opacity 120ms ease, border-color 120ms ease, background 120ms ease;
+    }
+    #touchHoldRing.active {
+      opacity: 1;
+      transform: scale(1);
+    }
+    #touchHoldRing.fired {
+      opacity: 1;
+      transform: scale(1.22);
+      border-color: rgba(251, 191, 36, 0.95);
+      background: rgba(251, 191, 36, 0.22);
+      box-shadow: 0 0 22px rgba(251, 191, 36, 0.55);
     }
     #gateScreen, #loadingScreen {
       position: fixed;
@@ -190,12 +226,15 @@
     <div id="movieHint">Click or Esc to skip</div>
   </div>
 
+  <div id="touchHoldRing"></div>
+
   <script type="module">
     import {
       CPU_STATUS,
       WebGLPresenter,
       createLocalStorageSaveStore,
       createSmacSession,
+      createTouchInputController,
     } from '../src/index.js';
     import { computeClientProof } from '../src/auth_protocol.js';
     import { gunzipBytes, unpackFiles } from '../src/asset_pack.js';
@@ -207,6 +246,7 @@
     const movieOverlay = el('movieOverlay');
     const moviePlayer = el('moviePlayer');
     const movieHint = el('movieHint');
+    const touchHoldRing = el('touchHoldRing');
 
     const presenter = new WebGLPresenter(canvas);
     const saveStore = createLocalStorageSaveStore();
@@ -220,6 +260,7 @@
     let lastFrameW = 1024;
     let lastFrameH = 768;
     let availableMovies = new Set();
+    let touchCtrl = null;
 
     function setLoading(title, pct = 0, meta = '') {
       gateScreen.classList.add('hidden');
@@ -247,6 +288,7 @@
         return;
       }
       if (movieActive) return;
+      touchCtrl?.cancel();
       movieActive = true;
       running = false;
       if (rafId) {
@@ -585,13 +627,74 @@
       2: { t: 0, x: -999, y: -999 },
     };
     let activeMouseButton = -1;
-    canvas.addEventListener('mousemove', (ev) => {
+    touchCtrl = createTouchInputController({
+      mapPoint: (clientX, clientY) => canvasCoords({ clientX, clientY }),
+      onMouseMove: (x, y, flags) => {
+        if (!session || movieActive) return;
+        session.runtime.pushMouseMove(x, y, flags);
+      },
+      onMouseButton: (button, down, x, y) => {
+        if (!session || movieActive) return;
+        canvas.focus();
+        session.runtime.pushMouseButton(button, down, x, y);
+      },
+      onDoubleClick: (button, x, y) => {
+        if (!session || movieActive) return;
+        const lParam = ((y & 0xFFFF) << 16) | (x & 0xFFFF);
+        const msg = button === 0 ? 0x0203 : 0x0206;
+        session.runtime.mouseX = x;
+        session.runtime.mouseY = y;
+        session.runtime.keyState[button === 0 ? 0x01 : 0x02] = 0x80;
+        session.runtime.pushMessage(msg, button === 0 ? 1 : 2, lParam);
+      },
+      onMouseWheel: (delta, x, y, flags) => {
+        if (!session || movieActive) return;
+        session.runtime.pushMouseWheel(delta, x, y, flags);
+      },
+      onLongPressState: (s) => {
+        if (!s.active) {
+          touchHoldRing.classList.remove('active', 'fired');
+          return;
+        }
+        touchHoldRing.style.left = `${s.clientX}px`;
+        touchHoldRing.style.top = `${s.clientY}px`;
+        touchHoldRing.classList.toggle('active', true);
+        touchHoldRing.classList.toggle('fired', Boolean(s.fired));
+      },
+      onHaptic: () => {
+        try { navigator.vibrate?.(18); } catch { /* ignore */ }
+      },
+    });
+    canvas.addEventListener('touchstart', (ev) => {
       if (!session || movieActive) return;
+      ev.preventDefault();
+      touchCtrl.onTouchStart(ev);
+    }, { passive: false });
+    canvas.addEventListener('touchmove', (ev) => {
+      if (!session || movieActive) return;
+      ev.preventDefault();
+      touchCtrl.onTouchMove(ev);
+    }, { passive: false });
+    canvas.addEventListener('touchend', (ev) => {
+      if (!session || movieActive) return;
+      ev.preventDefault();
+      touchCtrl.onTouchEnd(ev);
+    }, { passive: false });
+    canvas.addEventListener('touchcancel', () => {
+      touchCtrl.onTouchCancel();
+    }, { passive: true });
+    for (const gEvent of ['gesturestart', 'gesturechange', 'gestureend']) {
+      canvas.addEventListener(gEvent, (ev) => {
+        if (session && !movieActive) ev.preventDefault();
+      }, { passive: false });
+    }
+    canvas.addEventListener('mousemove', (ev) => {
+      if (!session || movieActive || touchCtrl.shouldIgnoreMouseEvent()) return;
       const p = canvasCoords(ev);
       session.runtime.pushMouseMove(p.x, p.y, mouseModFlags(ev));
     });
     canvas.addEventListener('mousedown', (ev) => {
-      if (!session || movieActive) return;
+      if (!session || movieActive || touchCtrl.shouldIgnoreMouseEvent()) return;
       canvas.focus();
       const p = canvasCoords(ev);
       const lParam = ((p.y & 0xFFFF) << 16) | (p.x & 0xFFFF);
@@ -612,13 +715,27 @@
       }
     });
     window.addEventListener('mouseup', (ev) => {
-      if (!session || activeMouseButton === -1) return;
+      if (!session || activeMouseButton === -1 || touchCtrl.shouldIgnoreMouseEvent()) return;
       const btn = ev.button;
       if (btn === activeMouseButton) activeMouseButton = -1;
       const p = canvasCoords(ev);
       session.runtime.pushMouseButton(btn, false, p.x, p.y);
     });
     canvas.addEventListener('contextmenu', (ev) => ev.preventDefault());
+    let wheelAccum = 0;
+    canvas.addEventListener('wheel', (ev) => {
+      if (!session || movieActive) return;
+      ev.preventDefault();
+      wheelAccum += ev.deltaY;
+      const step = 40;
+      const p = canvasCoords(ev);
+      const flags = mouseModFlags(ev);
+      while (Math.abs(wheelAccum) >= step) {
+        const dir = wheelAccum > 0 ? -120 : 120;
+        wheelAccum -= Math.sign(wheelAccum) * step;
+        session.runtime.pushMouseWheel(dir, p.x, p.y, flags);
+      }
+    }, { passive: false });
 
     const CODE_TO_VK = {
       Numpad0: 0x60, Numpad1: 0x61, Numpad2: 0x62, Numpad3: 0x63, Numpad4: 0x64,
@@ -672,6 +789,7 @@
       session.runtime.pushKey(vk, false);
     });
     window.addEventListener('blur', () => {
+      touchCtrl.cancel();
       if (session) session.runtime.keyState.fill(0);
     });
 

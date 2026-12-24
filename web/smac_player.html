@@ -508,6 +508,20 @@
       session.runtime.pushMouseButton(btn, false, p.x, p.y);
     });
     canvas.addEventListener('contextmenu', (ev) => ev.preventDefault());
+    let wheelAccum = 0;
+    canvas.addEventListener('wheel', (ev) => {
+      if (!session) return;
+      ev.preventDefault();
+      wheelAccum += ev.deltaY;
+      const step = 40;
+      const p = canvasCoords(ev);
+      const flags = mouseModFlags(ev);
+      while (Math.abs(wheelAccum) >= step) {
+        const dir = wheelAccum > 0 ? -120 : 120;
+        wheelAccum -= Math.sign(wheelAccum) * step;
+        session.runtime.pushMouseWheel(dir, p.x, p.y, flags);
+      }
+    }, { passive: false });
 
     // Full Win32 Keyboard Forwarding (Numpad, F1-F12, Arrows, Modifiers, WM_CHAR)
     const CODE_TO_VK = {
