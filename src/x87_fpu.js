@@ -155,8 +155,8 @@ function readMemFloat(dv, addr, op1) {
 /**
  * Execute a decoded x87 FPU instruction (`insn.op === 'X87'`).
  */
-export function execX87(memory, insn) {
-  const dv = new DataView(memory.buffer);
+export function execX87(memory, insn, cachedDv = null) {
+  const dv = cachedDv || new DataView(memory.buffer);
   const op1 = insn.rawOp1;
   const modrm = insn.modrm;
   const isReg = (modrm & 0xC0) === 0xC0;

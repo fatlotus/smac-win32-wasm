@@ -772,4 +772,83 @@ test('Kerberos-style ownership proof and SMPK pack enforce strict verification',
   assert.deepEqual([...unpacked[1].bytes], [0, 1, 2, 254, 255]);
 });
 
+test('Native WASM REPNE SCASB and SHRD match x86 interpreter semantics bit-for-bit', async () => {
+  const code = 0x401000;
+  const fakePe = {
+    entryPointVa: code,
+    imageBase: 0x400000,
+    sizeOfImage: 0x2000,
+    sections: [{ name: '.text', va: code, virtualAddress: 0x1000, virtualSize: 0x100, rawSize: 0x100, isExecutable: true, isWritable: false }],
+    imports: [],
+    importsByIatVa: new Map(),
+    importsByThunkVa: new Map(),
+  };
+
+  const runPair = async (bytes, init) => {
+    const runOne = async (mode) => {
+      const memory = new WebAssembly.Memory({ initial: 1024, maximum: 1024 });
+      const u8 = new Uint8Array(memory.buffer);
+      const dv = new DataView(memory.buffer);
+      u8.set(bytes, code);
+      if (init.mem) {
+        for (const [addr, data] of init.mem) u8.set(data, addr);
+      }
+      dv.setUint32(CPU_STATE_ADDR + CPU_OFF.EAX, init.eax ?? 0, true);
+      dv.setUint32(CPU_STATE_ADDR + CPU_OFF.ECX, init.ecx ?? 0, true);
+      dv.setUint32(CPU_STATE_ADDR + CPU_OFF.EDX, init.edx ?? 0, true);
+      dv.setUint32(CPU_STATE_ADDR + CPU_OFF.EDI, init.edi ?? 0, true);
+      dv.setUint32(CPU_STATE_ADDR + CPU_OFF.EFLAGS, init.eflags ?? 0x202, true);
+      dv.setUint32(CPU_STATE_ADDR + CPU_OFF.ESP, 0x003F0000, true);
+      dv.setUint32(CPU_STATE_ADDR + CPU_OFF.EIP, code, true);
+      dv.setUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, CPU_STATUS.RUNNING, true);
+
+      if (mode === 'interp') {
+        execOneInstruction(memory, code);
+      } else {
+        const cfg = recoverCFG(fakePe, u8, { entryRoots: [code], maxBlocks: 8, skipCallbackScan: true });
+        const compiled = compileCFGToWasm(cfg, { blockDirAddr: 0x1000, emitWat: false });
+        assert.equal(compiled.watText, '');
+        assert.ok(WebAssembly.validate(compiled.wasmBytes));
+        const mod = await WebAssembly.compile(compiled.wasmBytes);
+        const inst = await WebAssembly.instantiate(mod, {
+          env: {
+            memory,
+            win32_thunk: () => 0,
+            x87_exec: () => 0,
+            interp_one: () => { throw new Error('Expected native WASM, not interp_one fallback'); },
+          },
+        });
+        inst.exports.run_slice(8);
+      }
+      return {
+        eax: dv.getUint32(CPU_STATE_ADDR + CPU_OFF.EAX, true),
+        ecx: dv.getUint32(CPU_STATE_ADDR + CPU_OFF.ECX, true),
+        edx: dv.getUint32(CPU_STATE_ADDR + CPU_OFF.EDX, true),
+        edi: dv.getUint32(CPU_STATE_ADDR + CPU_OFF.EDI, true),
+        eflags: dv.getUint32(CPU_STATE_ADDR + CPU_OFF.EFLAGS, true) & 0xCD5,
+      };
+    };
+    const a = await runOne('interp');
+    const b = await runOne('wasm');
+    assert.deepEqual(b, a);
+  };
+
+  // REPNE SCASB (F2 AE) + RET (C3): matching null terminator (strlen), non-match, ECX=0, DF=1
+  const strBuf = new TextEncoder().encode('Biogen\0');
+  await runPair([0xF2, 0xAE, 0xC3], { eax: 0, ecx: 32, edi: 0x401800, mem: [[0x401800, strBuf]] });
+  await runPair([0xF2, 0xAE, 0xC3], { eax: 0x5A, ecx: 4, edi: 0x401800, mem: [[0x401800, strBuf]] });
+  await runPair([0xF2, 0xAE, 0xC3], { eax: 0, ecx: 0, edi: 0x401800, mem: [[0x401800, strBuf]] });
+  await runPair([0xF2, 0xAE, 0xC3], { eax: 0x42, ecx: 8, edi: 0x401806, eflags: 0x602, mem: [[0x401800, strBuf]] }); // DF=1
+
+  // SHRD EAX, EDX, CL (0F AD D0) + RET (C3)
+  await runPair([0x0F, 0xAD, 0xD0, 0xC3], { eax: 0x12345678, edx: 0xABCDEF01, ecx: 0 });
+  await runPair([0x0F, 0xAD, 0xD0, 0xC3], { eax: 0x12345678, edx: 0xABCDEF01, ecx: 8 });
+  await runPair([0x0F, 0xAD, 0xD0, 0xC3], { eax: 0x80000001, edx: 0x0000FFFF, ecx: 15 });
+  // SHRD EAX, EDX, imm8 (0F AC D0 04) + RET (C3)
+  await runPair([0x0F, 0xAC, 0xD0, 0x04, 0xC3], { eax: 0xDEADBEEF, edx: 0x12345678, ecx: 0 });
+  // 16-bit SHRD AX, DX, imm8 (66 0F AC D0 04) + RET (C3)
+  await runPair([0x66, 0x0F, 0xAC, 0xD0, 0x04, 0xC3], { eax: 0x1111BEEF, edx: 0x22225678, ecx: 0 });
+});
+
+
 

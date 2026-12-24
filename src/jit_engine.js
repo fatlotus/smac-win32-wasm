@@ -19,11 +19,16 @@ import { execOneInstruction } from './x86_interp.js';
  * Demand-driven WASM region JIT + precompiled SWPK loader + `_SELFMOD` interpreter engine.
  */
 export class WasmJitEngine {
-  constructor({ pe, memory, runtime, maxRegionBlocks = 192, hooks = null, hookVas = null }) {
+  constructor({ pe, memory, runtime, maxRegionBlocks = 768, hooks = null, hookVas = null }) {
     this.pe = pe;
     this.memory = memory;
+    this._buf = null;
+    this._u8 = null;
+    this._dv = null;
+    this._u32 = null;
     this.runtime = runtime;
     this.maxRegionBlocks = maxRegionBlocks;
+    this.decodedCache = new Map();
 
     this.hooks = new Map();
     if (hooks instanceof Map) {
@@ -72,6 +77,8 @@ export class WasmJitEngine {
       totalCompileMs: 0,
     };
 
+    const interpCacheArg = { insn: null, u8: null, dv: null };
+
     // Cached imports object shared by all compiled regions
     this.wasmImports = {
       env: {
@@ -79,17 +86,43 @@ export class WasmJitEngine {
         win32_thunk: (thunkVa) => this.runtime.dispatchThunk(thunkVa >>> 0),
         x87_exec: (va) => {
           this.stats.x87Calls++;
-          const u8 = new Uint8Array(this.memory.buffer);
-          const insn = decodeInstruction(u8, va >>> 0, this.pe.importsByIatVa);
-          if (insn.op === 'X87') execX87(this.memory, insn);
+          const u = va >>> 0;
+          this._syncViews();
+          let insn = this.decodedCache.get(u);
+          if (!insn) {
+            insn = decodeInstruction(this._u8, u, this.pe.importsByIatVa);
+            if (!this.isWritableExecVa(u)) this.decodedCache.set(u, insn);
+          }
+          if (insn.op === 'X87') execX87(this.memory, insn, this._dv);
           return 0;
         },
         interp_one: (va) => {
           this.stats.interpCalls++;
-          return execOneInstruction(this.memory, va >>> 0, this.pe.importsByIatVa);
+          const u = va >>> 0;
+          this._syncViews();
+          const isWritable = this.isWritableExecVa(u);
+          let insn = isWritable ? null : this.decodedCache.get(u);
+          if (!insn) {
+            insn = decodeInstruction(this._u8, u, this.pe.importsByIatVa);
+            if (!isWritable) this.decodedCache.set(u, insn);
+          }
+          interpCacheArg.insn = insn;
+          interpCacheArg.u8 = this._u8;
+          interpCacheArg.dv = this._dv;
+          return execOneInstruction(this.memory, u, this.pe.importsByIatVa, interpCacheArg);
         },
       },
     };
+  }
+
+  _syncViews() {
+    const buf = this.memory.buffer;
+    if (this._buf !== buf) {
+      this._buf = buf;
+      this._u8 = new Uint8Array(buf);
+      this._dv = new DataView(buf);
+      this._u32 = new Uint32Array(buf);
+    }
   }
 
   registerHook(va, fn) {
@@ -159,8 +192,8 @@ export class WasmJitEngine {
 
   compileRegion(entryVa) {
     const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    const u8 = new Uint8Array(this.memory.buffer);
-    const cfg = recoverCFG(this.pe, u8, {
+    this._syncViews();
+    const cfg = recoverCFG(this.pe, this._u8, {
       entryRoots: [entryVa >>> 0],
       maxBlocks: this.maxRegionBlocks,
       skipCallbackScan: true,
@@ -171,7 +204,7 @@ export class WasmJitEngine {
 
     const dirBytes = Math.max(12, cfg.blocks.length * 12);
     const blockDirAddr = this._allocBlockDir(dirBytes);
-    const compiled = compileCFGToWasm(cfg, { blockDirAddr });
+    const compiled = compileCFGToWasm(cfg, { blockDirAddr, emitWat: false });
 
     let instance;
     try {
@@ -213,26 +246,42 @@ export class WasmJitEngine {
   }
 
   /**
-   * Execute guest code up to `maxBlocks` basic blocks / interpreter steps.
+   * Execute guest code up to `maxBlocks` basic blocks / interpreter steps,
+   * optionally stopping cleanly once `performance.now() >= deadlineMs`.
    * Returns CPU_STATUS code.
    */
-  runSlice(maxBlocks = 2000000) {
+  runSlice(maxBlocks = 2000000, deadlineMs = 0) {
     let budget = maxBlocks | 0;
-    let dv = new DataView(this.memory.buffer);
-    let status = dv.getUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, true);
+    this._syncViews();
+    const hasDeadline = deadlineMs > 0;
+    const nowFn = hasDeadline ? (typeof performance !== 'undefined' ? () => performance.now() : () => Date.now()) : null;
+    const cpuBase = CPU_STATE_ADDR >>> 2;
+    const iEip = cpuBase + (CPU_OFF.EIP >>> 2);
+    const iEax = cpuBase + (CPU_OFF.EAX >>> 2);
+    const iStatus = cpuBase + (CPU_OFF.STATUS >>> 2);
+    const iExit = cpuBase + (CPU_OFF.EXIT_CODE >>> 2);
+    const iFault = cpuBase + (CPU_OFF.LAST_FAULT_VA >>> 2);
+    const iBlocks = cpuBase + (CPU_OFF.BLOCKS_EXECUTED >>> 2);
+
+    let status = this._u32[iStatus];
+    let dispatchCount = 0;
 
     while (status === CPU_STATUS.RUNNING && budget > 0) {
-      const eip = dv.getUint32(CPU_STATE_ADDR + CPU_OFF.EIP, true);
+      if (hasDeadline && (dispatchCount & 63) === 0 && dispatchCount > 0 && nowFn() >= deadlineMs) {
+        break;
+      }
+      dispatchCount++;
+
+      const eip = this._u32[iEip];
 
       // Sentinel returns
       if (eip === CALLBACK_RET_VA) {
-        dv.setUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, CPU_STATUS.CALLBACK_DONE, true);
+        this._u32[iStatus] = CPU_STATUS.CALLBACK_DONE;
         return CPU_STATUS.CALLBACK_DONE;
       }
       if (eip === ENTRY_RET_VA) {
-        const eax = dv.getUint32(CPU_STATE_ADDR + CPU_OFF.EAX, true);
-        dv.setUint32(CPU_STATE_ADDR + CPU_OFF.EXIT_CODE, eax, true);
-        dv.setUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, CPU_STATUS.HALTED, true);
+        this._u32[iExit] = this._u32[iEax];
+        this._u32[iStatus] = CPU_STATUS.HALTED;
         return CPU_STATUS.HALTED;
       }
 
@@ -241,11 +290,11 @@ export class WasmJitEngine {
       if (hookFn) {
         this.stats.hookCalls++;
         status = hookFn(this.runtime, this);
-        dv = new DataView(this.memory.buffer);
+        this._syncViews();
         if (status === undefined || status === null) {
-          status = dv.getUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, true);
+          status = this._u32[iStatus];
         } else {
-          dv.setUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, status, true);
+          this._u32[iStatus] = status;
         }
         budget--;
         continue;
@@ -254,8 +303,8 @@ export class WasmJitEngine {
       // Win32 / COM thunk space
       if (eip >= THUNK_BASE && eip < THUNK_END) {
         status = this.runtime.dispatchThunk(eip);
-        dv = new DataView(this.memory.buffer);
-        dv.setUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, status, true);
+        this._syncViews();
+        this._u32[iStatus] = status;
         budget--;
         continue;
       }
@@ -265,10 +314,10 @@ export class WasmJitEngine {
         let cur = eip;
         while (status === CPU_STATUS.RUNNING && budget > 0 && this.isWritableExecVa(cur)) {
           cur = execOneInstruction(this.memory, cur, this.pe.importsByIatVa);
-          dv = new DataView(this.memory.buffer);
+          this._syncViews();
           this.stats.selfModSteps++;
           budget--;
-          status = dv.getUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, true);
+          status = this._u32[iStatus];
           if (cur === CALLBACK_RET_VA || cur === ENTRY_RET_VA || this.hooks.has(cur) || (cur >= THUNK_BASE && cur < THUNK_END)) {
             break;
           }
@@ -280,17 +329,17 @@ export class WasmJitEngine {
       let region = this.blockToRegion.get(eip);
       if (!region) {
         if (!this.isExecutableVa(eip)) {
-          dv.setUint32(CPU_STATE_ADDR + CPU_OFF.LAST_FAULT_VA, eip, true);
-          dv.setUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, CPU_STATUS.UNMAPPED_EIP, true);
+          this._u32[iFault] = eip;
+          this._u32[iStatus] = CPU_STATUS.UNMAPPED_EIP;
           return CPU_STATUS.UNMAPPED_EIP;
         }
         region = this.compileRegion(eip);
-        dv = new DataView(this.memory.buffer);
+        this._syncViews();
         if (!region) {
           execOneInstruction(this.memory, eip, this.pe.importsByIatVa);
-          dv = new DataView(this.memory.buffer);
+          this._syncViews();
           budget--;
-          status = dv.getUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, true);
+          status = this._u32[iStatus];
           continue;
         }
       } else if (region.precompiled) {
@@ -305,12 +354,12 @@ export class WasmJitEngine {
               this.runtime.onDebugPrint(`[AOT] instantiate failed @ 0x${(region.entryVa >>> 0).toString(16)}: ${err.message}`);
             }
             region = this.compileRegion(eip);
-            dv = new DataView(this.memory.buffer);
+            this._syncViews();
             if (!region) {
               execOneInstruction(this.memory, eip, this.pe.importsByIatVa);
-              dv = new DataView(this.memory.buffer);
+              this._syncViews();
               budget--;
-              status = dv.getUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, true);
+              status = this._u32[iStatus];
               continue;
             }
           }
@@ -319,18 +368,19 @@ export class WasmJitEngine {
       }
 
       this.stats.regionDispatches++;
-      const blocksBefore = dv.getUint32(CPU_STATE_ADDR + CPU_OFF.BLOCKS_EXECUTED, true);
-      status = region.instance.exports.run_slice(budget);
-      dv = new DataView(this.memory.buffer);
-      const blocksAfter = dv.getUint32(CPU_STATE_ADDR + CPU_OFF.BLOCKS_EXECUTED, true);
+      const blocksBefore = this._u32[iBlocks];
+      const stepBudget = hasDeadline && budget > 50000 ? 50000 : budget;
+      status = region.instance.exports.run_slice(stepBudget);
+      this._syncViews();
+      const blocksAfter = this._u32[iBlocks];
       const consumed = (blocksAfter - blocksBefore) >>> 0;
       budget -= consumed > 0 ? consumed : 1;
 
       if (status === CPU_STATUS.UNMAPPED_EIP) {
-        const nextEip = dv.getUint32(CPU_STATE_ADDR + CPU_OFF.EIP, true);
+        const nextEip = this._u32[iEip];
         if (this.isExecutableVa(nextEip) || this.hooks.has(nextEip) || nextEip === CALLBACK_RET_VA || nextEip === ENTRY_RET_VA || (nextEip >= THUNK_BASE && nextEip < THUNK_END)) {
           status = CPU_STATUS.RUNNING;
-          dv.setUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, CPU_STATUS.RUNNING, true);
+          this._u32[iStatus] = CPU_STATUS.RUNNING;
         } else {
           return CPU_STATUS.UNMAPPED_EIP;
         }
@@ -343,6 +393,7 @@ export class WasmJitEngine {
   reset() {
     this.dirCursor = BLOCK_DIR_ADDR;
     this.blockToRegion.clear();
+    this.decodedCache.clear();
     this.regions = [];
     let precompiledWasmBytes = 0;
     for (const r of this.precompiledRegions) {

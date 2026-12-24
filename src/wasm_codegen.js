@@ -58,6 +58,7 @@ class FuncEmitter {
  */
 export function compileCFGToWasm(cfg, options = {}) {
   const blockDirAddr = (options.blockDirAddr ?? BLOCK_DIR_ADDR) >>> 0;
+  const emitWat = options.emitWat !== false;
   const mod = new WasmModuleBuilder();
 
   // Imported linear memory, Win32 thunk dispatcher, x87 FPU helper & instruction fallback
@@ -319,10 +320,10 @@ export function compileCFGToWasm(cfg, options = {}) {
     'PUSHAD', 'POPAD', 'PUSHA', 'POPA',
     'SAHF', 'LAHF', 'ENTER', 'SALC', 'XLAT', 'RDTSC', 'CPUID',
     'LODSB', 'LODSW', 'LODSD',
-    'SCASB', 'SCASW', 'SCASD',
+    'SCASW', 'SCASD',
     'CMPSB', 'CMPSW', 'CMPSD',
     'STOSW', 'MOVSW',
-    'SHLD', 'SHRD', 'XADD', 'CMPXCHG', 'BSWAP',
+    'SHLD', 'XADD', 'CMPXCHG', 'BSWAP',
   ]);
 
   // Compile each CFG function chunk + build WAT documentation
@@ -357,9 +358,11 @@ export function compileCFGToWasm(cfg, options = {}) {
   for (const fn of cfg.functions) {
     const K = fn.blocks.length;
     const e = new FuncEmitter();
-    const watLines = [];
-    watLines.push(`(func $${fn.name} (param $blk i32) (param $budget i32) (result i32)`);
-    watLines.push(`  ;; Entry VA ${hex32(fn.entryVa)}, ${K} basic blocks`);
+    const watLines = emitWat ? [] : null;
+    if (emitWat) {
+      watLines.push(`(func $${fn.name} (param $blk i32) (param $budget i32) (result i32)`);
+      watLines.push(`  ;; Entry VA ${hex32(fn.entryVa)}, ${K} basic blocks`);
+    }
 
     const emitReloadCpu = () => {
       for (let r = 0; r < 8; r++) {
@@ -379,7 +382,7 @@ export function compileCFGToWasm(cfg, options = {}) {
 
     // Prologue: load CPU state from CPU_STATE_ADDR
     emitReloadCpu();
-    watLines.push(`  ;; Prologue: load EAX..EDI, EIP, EFLAGS from ${hex32(CPU_STATE_ADDR)}`);
+    if (emitWat) watLines.push(`  ;; Prologue: load EAX..EDI, EIP, EFLAGS from ${hex32(CPU_STATE_ADDR)}`);
 
     // Helpers for codegen inside fn
     const emitGetReg32 = (r) => e.lget(L_REG_BASE + r);
@@ -537,7 +540,7 @@ export function compileCFGToWasm(cfg, options = {}) {
       const baseDispatchDepth = K - 1 - i;
       const baseExitDepth = K - i;
 
-      watLines.push(`  ;; --- block_${i} (${hex32(blk.startVa)}..${hex32(blk.endVa)}) ---`);
+      if (emitWat) watLines.push(`  ;; --- block_${i} (${hex32(blk.startVa)}..${hex32(blk.endVa)}) ---`);
 
       // Decrement budget & increment block counter
       e.lget(L_BUDGET).i32(1).op(OP.i32_sub).lset(L_BUDGET);
@@ -553,7 +556,7 @@ export function compileCFGToWasm(cfg, options = {}) {
       let handledTerminator = false;
 
       for (const insn of blk.insns) {
-        watLines.push(`  ;; ${hex32(insn.va)}: ${insn.text}`);
+        if (emitWat) watLines.push(`  ;; ${hex32(insn.va)}: ${insn.text}`);
         const op = insn.op;
         const ops = insn.ops;
 
@@ -563,7 +566,7 @@ export function compileCFGToWasm(cfg, options = {}) {
           emitReadOp(ops[1]);
           e.lset(L_TMP0);
           emitWriteOpFromTmp(ops[0], L_TMP0);
-          watLines.push(`  ;;   ${ops[0].kind === 'reg' ? REG_NAMES[ops[0].reg & 7] : 'mem'} <- src`);
+          if (emitWat) watLines.push(`  ;;   ${ops[0].kind === 'reg' ? REG_NAMES[ops[0].reg & 7] : 'mem'} <- src`);
         } else if (op === 'MOVZX') {
           emitReadOp(ops[1]);
           e.lset(L_TMP0);
@@ -927,6 +930,70 @@ export function compileCFGToWasm(cfg, options = {}) {
           } else {
             emitOne();
           }
+        } else if (op === 'SCASB') {
+          // step = DF ? -1 : 1
+          e.lget(L_EFLAGS).i32(0x400).op(OP.i32_and)
+            .if_(VALTYPE.i32).i32(-1).else_().i32(1).end().lset(L_TMP0);
+
+          const emitScanOne = () => {
+            // b = safe_load8(edi); a = eax & 0xFF; res = (a - b) & 0xFF
+            e.lget(L_EDI).call(fnSafeLoad8).lset(L_TMP1);
+            e.lget(L_EAX).i32(0xFF).op(OP.i32_and).lget(L_TMP1).op(OP.i32_sub).i32(0xFF).op(OP.i32_and).lset(L_TMP2);
+            e.lget(L_EAX).i32(0xFF).op(OP.i32_and).lget(L_TMP1).lget(L_TMP2).lget(L_EFLAGS);
+            emitFlagsSub(8);
+            e.lset(L_EFLAGS);
+            e.lget(L_EDI).lget(L_TMP0).op(OP.i32_add).lset(L_EDI);
+          };
+
+          if (insn.rep) {
+            e.block().loop();
+            e.lget(L_ECX).op(OP.i32_eqz).brIf(1);
+            emitScanOne();
+            e.lget(L_ECX).i32(1).op(OP.i32_sub).lset(L_ECX);
+            if (insn.rep === 'repne') {
+              // Stop when ZF == 1
+              e.lget(L_EFLAGS).i32(0x40).op(OP.i32_and).brIf(1);
+            } else {
+              // Stop when ZF == 0
+              e.lget(L_EFLAGS).i32(0x40).op(OP.i32_and).op(OP.i32_eqz).brIf(1);
+            }
+            e.br(0);
+            e.end().end();
+          } else {
+            emitScanOne();
+          }
+        } else if (op === 'SHRD') {
+          const size = ops[0].size;
+          emitReadOp(ops[0]);
+          maskVal(size);
+          e.lset(L_TMP0); // dst
+          emitReadOp(ops[1]);
+          maskVal(size);
+          e.lset(L_TMP1); // src
+          emitReadOp(ops[2]);
+          e.i32(31).op(OP.i32_and).lset(L_TMP2); // cnt
+          e.lget(L_TMP2).i32(0).op(OP.i32_ne).if_();
+          if (size === 32) {
+            // (dst >>> cnt) | (src << (32 - cnt))  (cnt is 1..31)
+            e.lget(L_TMP0).lget(L_TMP2).op(OP.i32_shr_u)
+              .lget(L_TMP1).i32(32).lget(L_TMP2).op(OP.i32_sub).op(OP.i32_shl)
+              .op(OP.i32_or)
+              .ltee(L_TMP0).lget(L_EFLAGS);
+            emitFlagsLogic(32);
+            e.lset(L_EFLAGS);
+            emitWriteOpFromTmp(ops[0], L_TMP0);
+          } else {
+            // For 16-bit, handle cnt >= 16 gracefully via safe mask match with x86_interp.js
+            e.lget(L_TMP0).lget(L_TMP2).op(OP.i32_shr_u)
+              .lget(L_TMP1).i32(16).lget(L_TMP2).op(OP.i32_sub).op(OP.i32_shl)
+              .op(OP.i32_or)
+              .i32(0xFFFF).op(OP.i32_and)
+              .ltee(L_TMP0).lget(L_EFLAGS);
+            emitFlagsLogic(16);
+            e.lset(L_EFLAGS);
+            emitWriteOpFromTmp(ops[0], L_TMP0);
+          }
+          e.end();
         } else if (op === 'JMP') {
           if (blk.termKind === 'jmp') {
             const targetBlk = cfg.blockByVa.get(blk.jumpTargetVa);
@@ -1101,8 +1168,10 @@ export function compileCFGToWasm(cfg, options = {}) {
     emitFlushCpu();
     e.lget(L_BUDGET);
 
-    watLines.push(`  ;; Epilogue: flush registers & return remaining budget`);
-    watLines.push(`)`);
+    if (emitWat) {
+      watLines.push(`  ;; Epilogue: flush registers & return remaining budget`);
+      watLines.push(`)`);
+    }
 
     const funcIdx = mod.addFunction(
       [VALTYPE.i32, VALTYPE.i32],
@@ -1111,13 +1180,15 @@ export function compileCFGToWasm(cfg, options = {}) {
       e.w.toUint8Array(),
     );
     compiledFuncIndices.push(funcIdx);
-    watByFunction.push({
-      id: fn.id,
-      name: fn.name,
-      entryVa: fn.entryVa,
-      blockCount: fn.blocks.length,
-      wat: watLines.join('\n'),
-    });
+    if (emitWat) {
+      watByFunction.push({
+        id: fn.id,
+        name: fn.name,
+        entryVa: fn.entryVa,
+        blockCount: fn.blocks.length,
+        wat: watLines.join('\n'),
+      });
+    }
   }
 
   // Table for call_indirect over compiled guest functions
@@ -1213,20 +1284,22 @@ export function compileCFGToWasm(cfg, options = {}) {
   mod.addExport('run_slice', 0x00, fnRunSlice);
 
   const wasmBytes = mod.build();
-  const headerWat = [
-    `(module`,
-    `  (import "env" "memory" (memory ${INITIAL_WASM_PAGES} ${MAX_WASM_PAGES}))`,
-    `  (import "env" "win32_thunk" (func $win32_thunk (param i32) (result i32)))`,
-    `  (import "env" "x87_exec" (func $x87_exec (param i32) (result i32)))`,
-    `  (import "env" "interp_one" (func $interp_one (param i32) (result i32)))`,
-    `  ;; Block Directory: ${blockDirCount} entries at ${hex32(blockDirAddr)}`,
-    `  ;; Functions lifted: ${cfg.functions.length}, Instructions: ${cfg.insnCount}`,
-    ``,
-    ...watByFunction.map((f) => f.wat),
-    ``,
-    `  (export "run_slice" (func $run_slice))`,
-    `)`,
-  ].join('\n');
+  const headerWat = emitWat
+    ? [
+        `(module`,
+        `  (import "env" "memory" (memory ${INITIAL_WASM_PAGES} ${MAX_WASM_PAGES}))`,
+        `  (import "env" "win32_thunk" (func $win32_thunk (param i32) (result i32)))`,
+        `  (import "env" "x87_exec" (func $x87_exec (param i32) (result i32)))`,
+        `  (import "env" "interp_one" (func $interp_one (param i32) (result i32)))`,
+        `  ;; Block Directory: ${blockDirCount} entries at ${hex32(blockDirAddr)}`,
+        `  ;; Functions lifted: ${cfg.functions.length}, Instructions: ${cfg.insnCount}`,
+        ``,
+        ...watByFunction.map((f) => f.wat),
+        ``,
+        `  (export "run_slice" (func $run_slice))`,
+        `)`,
+      ].join('\n')
+    : '';
 
   return {
     wasmBytes,

@@ -102,6 +102,7 @@ export async function createSmacSession(peBytes, options = {}) {
     onDebugPrint: options.onDebugPrint,
     onVfsWrite: options.onVfsWrite,
     onVfsDelete: options.onVfsDelete,
+    traceEnabled: options.traceEnabled !== false,
   });
 
   if (options.vfsFiles) {
@@ -140,7 +141,7 @@ export async function createSmacSession(peBytes, options = {}) {
       pe: transpiled.pe,
       memory,
       runtime,
-      maxRegionBlocks: options.maxRegionBlocks || 192,
+      maxRegionBlocks: options.maxRegionBlocks || 768,
       hooks,
     });
     if (Array.isArray(options.precompiledBundles)) {
@@ -211,19 +212,19 @@ export async function createSmacSession(peBytes, options = {}) {
     };
   };
 
-  const runSlice = (maxBlocks = 2000000) => {
-    const dv = new DataView(memory.buffer);
-    const curStatus = dv.getUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, true);
-    if (curStatus === CPU_STATUS.YIELD_FRAME) {
-      dv.setUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, CPU_STATUS.RUNNING, true);
+  const runSlice = (maxBlocks = 2000000, deadlineMs = 0) => {
+    const u32 = runtime.u32;
+    const iStatus = (CPU_STATE_ADDR + CPU_OFF.STATUS) >>> 2;
+    if (u32[iStatus] === CPU_STATUS.YIELD_FRAME) {
+      u32[iStatus] = CPU_STATUS.RUNNING;
     }
-    if (jitEngine) return jitEngine.runSlice(maxBlocks | 0);
+    if (jitEngine) return jitEngine.runSlice(maxBlocks | 0, deadlineMs);
     return instance.exports.run_slice(maxBlocks | 0);
   };
 
-  const runFrame = (maxBlocks = 2000000) => {
+  const runFrame = (maxBlocks = 2000000, deadlineMs = 0) => {
     runtime.tickTimers();
-    return runSlice(maxBlocks);
+    return runSlice(maxBlocks, deadlineMs);
   };
 
   const stepBlock = () => runSlice(1);

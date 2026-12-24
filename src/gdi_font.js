@@ -289,18 +289,39 @@ export function getGdiTextMetrics(font) {
   return tm;
 }
 
+const _measureCache = new Map();
+const _maskCache = new Map();
+const MAX_MEASURE_CACHE = 2048;
+const MAX_MASK_CACHE = 1024;
+
+export function clearGdiFontCaches() {
+  _metricsCache.clear();
+  _measureCache.clear();
+  _maskCache.clear();
+}
+
 export function measureGdiText(font, text) {
   const tm = getGdiTextMetrics(font);
   if (!text) return { cx: 0, cy: tm.tmHeight };
+  const cssFont = buildCssFont(font);
+  const key = `${cssFont}\0${text}`;
+  const cached = _measureCache.get(key);
+  if (cached !== undefined) {
+    _measureCache.delete(key);
+    _measureCache.set(key, cached);
+    return { cx: cached, cy: tm.tmHeight };
+  }
   const ctx = _getFontCtx(128, 64);
   if (!ctx) {
     return { cx: text.length * 8, cy: tm.tmHeight };
   }
-  ctx.font = buildCssFont(font);
-  return {
-    cx: Math.ceil(ctx.measureText(text).width),
-    cy: tm.tmHeight,
-  };
+  ctx.font = cssFont;
+  const cx = Math.ceil(ctx.measureText(text).width);
+  if (_measureCache.size >= MAX_MEASURE_CACHE) {
+    _measureCache.delete(_measureCache.keys().next().value);
+  }
+  _measureCache.set(key, cx);
+  return { cx, cy: tm.tmHeight };
 }
 
 function _decodeColorRef(colorRef, paletteRGBA) {
@@ -315,8 +336,8 @@ function _decodeColorRef(colorRef, paletteRGBA) {
 
 /**
  * Draw Win32 GDI text using authentic Canvas2D TrueType fonts when available
- * (loading SMAC's own Arial Narrow / Alpha Centauri .ttf faces in the browser),
- * with crisp bitmap fallback in headless Node.
+ * (with single-channel alpha mask LRU caching to avoid mobile GPU readback stalls),
+ * falling back to crisp bitmap font in headless Node.
  */
 export function drawGdiText({
   u8,
@@ -385,20 +406,8 @@ export function drawGdiText({
 
   const padX = 4;
   const padY = 4;
-  const boxW = Math.min(_scratchCanvas.width, Math.max(1, cx + padX * 2));
-  const boxH = Math.min(_scratchCanvas.height, Math.max(1, tm.tmHeight + padY * 2));
-
-  ctx.clearRect(0, 0, boxW, boxH);
-  ctx.font = buildCssFont(font);
-  ctx.textBaseline = 'alphabetic';
-  ctx.textAlign = 'left';
-  ctx.fillStyle = '#ffffff';
-  ctx.fillText(text, padX, padY + tm.tmAscent);
-  if (font?.underline) {
-    ctx.fillRect(padX, padY + tm.tmAscent + 1, Math.max(1, cx), 1);
-  }
-
   const topY = baselineY - tm.tmAscent;
+
   if (opaque) {
     const ox0 = Math.max(clipL, drawX);
     const ox1 = Math.min(clipR, drawX + cx);
@@ -428,7 +437,35 @@ export function drawGdiText({
     }
   }
 
-  const imgData = ctx.getImageData(0, 0, boxW, boxH).data;
+  const cssFont = buildCssFont(font);
+  const maskKey = `${cssFont}\0${font?.underline ? 1 : 0}\0${text}`;
+  let mask = _maskCache.get(maskKey);
+  if (mask) {
+    _maskCache.delete(maskKey);
+    _maskCache.set(maskKey, mask);
+  } else {
+    const boxW = Math.min(_scratchCanvas.width, Math.max(1, cx + padX * 2));
+    const boxH = Math.min(_scratchCanvas.height, Math.max(1, tm.tmHeight + padY * 2));
+    ctx.clearRect(0, 0, boxW, boxH);
+    ctx.font = cssFont;
+    ctx.textBaseline = 'alphabetic';
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText(text, padX, padY + tm.tmAscent);
+    if (font?.underline) {
+      ctx.fillRect(padX, padY + tm.tmAscent + 1, Math.max(1, cx), 1);
+    }
+    const imgData = ctx.getImageData(0, 0, boxW, boxH).data;
+    const alpha = new Uint8Array(boxW * boxH);
+    for (let i = 0; i < alpha.length; i++) alpha[i] = imgData[i * 4 + 3];
+    mask = { boxW, boxH, alpha };
+    if (_maskCache.size >= MAX_MASK_CACHE) {
+      _maskCache.delete(_maskCache.keys().next().value);
+    }
+    _maskCache.set(maskKey, mask);
+  }
+
+  const { boxW, boxH, alpha } = mask;
   const fg565 = ((fg.r >> 3) << 11) | ((fg.g >> 2) << 5) | (fg.b >> 3);
   const fg565Lo = fg565 & 0xFF, fg565Hi = (fg565 >> 8) & 0xFF;
   const originX = drawX - padX;
@@ -439,9 +476,9 @@ export function drawGdiText({
     if (py < clipT || py >= clipB) continue;
     const memRow = topDown ? py : (height - 1 - py);
     const rowOff = bufPtr + memRow * pitch;
-    const srcRowOff = sy * boxW * 4;
+    const srcRowOff = sy * boxW;
     for (let sx = 0; sx < boxW; sx++) {
-      const a = imgData[srcRowOff + sx * 4 + 3];
+      const a = alpha[srcRowOff + sx];
       if (a === 0) continue;
       const px = originX + sx;
       if (px < clipL || px >= clipR) continue;
@@ -454,11 +491,11 @@ export function drawGdiText({
         }
       } else if (bpp === 32) {
         const off = rowOff + px * 4;
-        const alpha = a / 255;
-        const inv = 1 - alpha;
-        u8[off + 0] = Math.round(fg.b * alpha + u8[off + 0] * inv);
-        u8[off + 1] = Math.round(fg.g * alpha + u8[off + 1] * inv);
-        u8[off + 2] = Math.round(fg.r * alpha + u8[off + 2] * inv);
+        const af = a / 255;
+        const inv = 1 - af;
+        u8[off + 0] = Math.round(fg.b * af + u8[off + 0] * inv);
+        u8[off + 1] = Math.round(fg.g * af + u8[off + 1] * inv);
+        u8[off + 2] = Math.round(fg.r * af + u8[off + 2] * inv);
         u8[off + 3] = 255;
       }
     }

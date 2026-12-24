@@ -52,14 +52,19 @@ export function createDefaultPaletteRGBA() {
 }
 
 export class Win32Runtime {
-  constructor({ memory, pe, fsProvider = null, onPresent = null, onDebugPrint = null, onVfsWrite = null, onVfsDelete = null }) {
+  constructor({ memory, pe, fsProvider = null, onPresent = null, onDebugPrint = null, onVfsWrite = null, onVfsDelete = null, traceEnabled = true }) {
     this.memory = memory;
+    this._buf = null;
+    this._u8 = null;
+    this._dv = null;
+    this._u32 = null;
     this.pe = pe;
     this.fsProvider = fsProvider;
     this.onPresent = onPresent;
     this.onDebugPrint = onDebugPrint;
     this.onVfsWrite = onVfsWrite;
     this.onVfsDelete = onVfsDelete;
+    this.traceEnabled = traceEnabled !== false;
     this.wasmExports = null;
     this.execEngine = null;
 
@@ -149,12 +154,29 @@ export class Win32Runtime {
     this.execEngine = engine;
   }
 
+  _syncViews() {
+    const buf = this.memory.buffer;
+    if (this._buf !== buf) {
+      this._buf = buf;
+      this._u8 = new Uint8Array(buf);
+      this._dv = new DataView(buf);
+      this._u32 = new Uint32Array(buf);
+    }
+  }
+
   get u8() {
-    return new Uint8Array(this.memory.buffer);
+    this._syncViews();
+    return this._u8;
   }
 
   get dv() {
-    return new DataView(this.memory.buffer);
+    this._syncViews();
+    return this._dv;
+  }
+
+  get u32() {
+    this._syncViews();
+    return this._u32;
   }
 
   ensureCapacity(endAddr) {
@@ -162,6 +184,7 @@ export class Win32Runtime {
     if (endAddr <= currentBytes) return;
     const neededPages = Math.ceil((endAddr - currentBytes) / WASM_PAGE_SIZE);
     this.memory.grow(neededPages);
+    this._syncViews();
   }
 
   alloc(size, align = 16) {
@@ -204,38 +227,41 @@ export class Win32Runtime {
   }
 
   readArg(n) {
-    const esp = this.dv.getUint32(CPU_STATE_ADDR + CPU_OFF.ESP, true);
+    const u32 = this.u32;
+    const esp = u32[(CPU_STATE_ADDR + CPU_OFF.ESP) >>> 2];
     const addr = (esp + 4 + n * 4) >>> 0;
-    if (addr + 4 > this.memory.buffer.byteLength) return 0;
-    return this.dv.getUint32(addr, true);
+    if (addr + 4 > this._buf.byteLength) return 0;
+    return (addr & 3) === 0 ? u32[addr >>> 2] : this._dv.getUint32(addr, true);
   }
 
   getReg(off) {
-    return this.dv.getUint32(CPU_STATE_ADDR + off, true);
+    return this.u32[(CPU_STATE_ADDR + off) >>> 2];
   }
 
   setReg(off, val) {
-    this.dv.setUint32(CPU_STATE_ADDR + off, val >>> 0, true);
+    this.u32[(CPU_STATE_ADDR + off) >>> 2] = val >>> 0;
   }
 
   // Standard __stdcall return: pop return VA, clean argCount * 4 bytes, write EAX & EIP
   returnStdcall(argCount, retVal) {
-    const dv = this.dv;
-    const esp = dv.getUint32(CPU_STATE_ADDR + CPU_OFF.ESP, true);
-    const retVa = dv.getUint32(esp, true);
-    dv.setUint32(CPU_STATE_ADDR + CPU_OFF.EAX, retVal >>> 0, true);
-    dv.setUint32(CPU_STATE_ADDR + CPU_OFF.ESP, (esp + 4 + argCount * 4) >>> 0, true);
-    dv.setUint32(CPU_STATE_ADDR + CPU_OFF.EIP, retVa >>> 0, true);
+    const u32 = this.u32;
+    const base = CPU_STATE_ADDR >>> 2;
+    const esp = u32[base + (CPU_OFF.ESP >>> 2)];
+    const retVa = (esp & 3) === 0 ? u32[esp >>> 2] : this._dv.getUint32(esp, true);
+    u32[base + (CPU_OFF.EAX >>> 2)] = retVal >>> 0;
+    u32[base + (CPU_OFF.ESP >>> 2)] = (esp + 4 + argCount * 4) >>> 0;
+    u32[base + (CPU_OFF.EIP >>> 2)] = retVa >>> 0;
     return CPU_STATUS.RUNNING;
   }
 
   returnCdecl(retVal) {
-    const dv = this.dv;
-    const esp = dv.getUint32(CPU_STATE_ADDR + CPU_OFF.ESP, true);
-    const retVa = dv.getUint32(esp, true);
-    dv.setUint32(CPU_STATE_ADDR + CPU_OFF.EAX, retVal >>> 0, true);
-    dv.setUint32(CPU_STATE_ADDR + CPU_OFF.ESP, (esp + 4) >>> 0, true);
-    dv.setUint32(CPU_STATE_ADDR + CPU_OFF.EIP, retVa >>> 0, true);
+    const u32 = this.u32;
+    const base = CPU_STATE_ADDR >>> 2;
+    const esp = u32[base + (CPU_OFF.ESP >>> 2)];
+    const retVa = (esp & 3) === 0 ? u32[esp >>> 2] : this._dv.getUint32(esp, true);
+    u32[base + (CPU_OFF.EAX >>> 2)] = retVal >>> 0;
+    u32[base + (CPU_OFF.ESP >>> 2)] = (esp + 4) >>> 0;
+    u32[base + (CPU_OFF.EIP >>> 2)] = retVa >>> 0;
     return CPU_STATUS.RUNNING;
   }
 
@@ -1092,6 +1118,10 @@ export class Win32Runtime {
     if (!entry) {
       this.setReg(CPU_OFF.LAST_FAULT_VA, va);
       return CPU_STATUS.UNMAPPED_EIP;
+    }
+
+    if (!this.traceEnabled) {
+      return entry.handler(this);
     }
 
     const arg0 = this.readArg(0);

@@ -132,10 +132,10 @@ function pop32(dv) {
  * and as a WASM fallback helper for rare/complex instructions like PUSHAD, SCAS, CMPS, X87).
  * Returns next EIP.
  */
-export function execOneInstruction(memory, va, importsByIatVa = null) {
-  const u8 = new Uint8Array(memory.buffer);
-  const dv = new DataView(memory.buffer);
-  const insn = decodeInstruction(u8, va >>> 0, importsByIatVa);
+export function execOneInstruction(memory, va, importsByIatVa = null, cache = null) {
+  const u8 = cache?.u8 || new Uint8Array(memory.buffer);
+  const dv = cache?.dv || new DataView(memory.buffer);
+  const insn = cache?.insn || decodeInstruction(u8, va >>> 0, importsByIatVa);
   const op = insn.op;
   const ops = insn.ops;
   let nextEip = ((va >>> 0) + insn.len) >>> 0;
