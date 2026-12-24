@@ -1,0 +1,243 @@
+/**
+ * WebGL2 / WebGL1 GPU-Palettized (8-bit indexed + 256x1 RGBA LUT) & Truecolor Presenter.
+ */
+
+const VS_WEBGL2 = `#version 300 es
+out vec2 v_uv;
+void main() {
+  vec2 pos = vec2(
+    (gl_VertexID == 1) ? 3.0 : -1.0,
+    (gl_VertexID == 2) ? 3.0 : -1.0
+  );
+  v_uv = vec2((pos.x + 1.0) * 0.5, 1.0 - (pos.y + 1.0) * 0.5);
+  gl_Position = vec4(pos, 0.0, 1.0);
+}`;
+
+const FS_WEBGL2 = `#version 300 es
+precision mediump float;
+in vec2 v_uv;
+uniform sampler2D u_fb;
+uniform sampler2D u_pal;
+uniform int u_mode; // 0 = 8-bit palettized, 1 = 32-bit BGRA
+uniform float u_scanlines;
+uniform vec2 u_res;
+out vec4 fragColor;
+
+void main() {
+  vec4 color;
+  if (u_mode == 0) {
+    float idx = texture(u_fb, v_uv).r;
+    float palU = (idx * 255.0 + 0.5) / 256.0;
+    color = texture(u_pal, vec2(palU, 0.5));
+  } else {
+    vec4 bgra = texture(u_fb, v_uv);
+    color = vec4(bgra.b, bgra.g, bgra.r, 1.0);
+  }
+  if (u_scanlines > 0.001) {
+    float row = sin(v_uv.y * u_res.y * 3.14159265 * 2.0);
+    color.rgb *= 1.0 - u_scanlines * 0.14 * (0.5 - 0.5 * row);
+  }
+  fragColor = vec4(color.rgb, 1.0);
+}`;
+
+const VS_WEBGL1 = `
+attribute vec2 a_pos;
+varying vec2 v_uv;
+void main() {
+  v_uv = vec2((a_pos.x + 1.0) * 0.5, 1.0 - (a_pos.y + 1.0) * 0.5);
+  gl_Position = vec4(a_pos, 0.0, 1.0);
+}`;
+
+const FS_WEBGL1 = `
+precision mediump float;
+varying vec2 v_uv;
+uniform sampler2D u_fb;
+uniform sampler2D u_pal;
+uniform int u_mode;
+uniform float u_scanlines;
+uniform vec2 u_res;
+
+void main() {
+  vec4 color;
+  if (u_mode == 0) {
+    float idx = texture2D(u_fb, v_uv).r;
+    float palU = (idx * 255.0 + 0.5) / 256.0;
+    color = texture2D(u_pal, vec2(palU, 0.5));
+  } else {
+    vec4 bgra = texture2D(u_fb, v_uv);
+    color = vec4(bgra.b, bgra.g, bgra.r, 1.0);
+  }
+  if (u_scanlines > 0.001) {
+    float row = sin(v_uv.y * u_res.y * 3.14159265 * 2.0);
+    color.rgb *= 1.0 - u_scanlines * 0.14 * (0.5 - 0.5 * row);
+  }
+  gl_FragColor = vec4(color.rgb, 1.0);
+}`;
+
+export class WebGLPresenter {
+  constructor(canvas) {
+    this.canvas = canvas;
+    this.isWebGL2 = false;
+    this.gl = null;
+    this.nearest = true;
+    this.scanlines = 0.0;
+    this.fbWidth = 0;
+    this.fbHeight = 0;
+    this.fbBpp = 0;
+    this.rowScratch = null;
+    this._initGL();
+  }
+
+  _compileShader(gl, type, src) {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+      throw new Error(`Shader compile error: ${gl.getShaderInfoLog(sh)}`);
+    }
+    return sh;
+  }
+
+  _initGL() {
+    let gl = this.canvas.getContext('webgl2', { antialias: false, alpha: false, preserveDrawingBuffer: true });
+    if (gl) {
+      this.isWebGL2 = true;
+    } else {
+      gl = this.canvas.getContext('webgl', { antialias: false, alpha: false, preserveDrawingBuffer: true });
+      this.isWebGL2 = false;
+    }
+    if (!gl) {
+      throw new Error('WebGL context unavailable in this browser.');
+    }
+    this.gl = gl;
+
+    const vs = this._compileShader(gl, gl.VERTEX_SHADER, this.isWebGL2 ? VS_WEBGL2 : VS_WEBGL1);
+    const fs = this._compileShader(gl, gl.FRAGMENT_SHADER, this.isWebGL2 ? FS_WEBGL2 : FS_WEBGL1);
+    const prog = gl.createProgram();
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      throw new Error(`Program link error: ${gl.getProgramInfoLog(prog)}`);
+    }
+    this.prog = prog;
+
+    if (this.isWebGL2) {
+      this.vao = gl.createVertexArray();
+    } else {
+      const buf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+      this.vbo = buf;
+      this.aPos = gl.getAttribLocation(prog, 'a_pos');
+    }
+
+    this.uFb = gl.getUniformLocation(prog, 'u_fb');
+    this.uPal = gl.getUniformLocation(prog, 'u_pal');
+    this.uMode = gl.getUniformLocation(prog, 'u_mode');
+    this.uScanlines = gl.getUniformLocation(prog, 'u_scanlines');
+    this.uRes = gl.getUniformLocation(prog, 'u_res');
+
+    this.fbTex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, this.fbTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+
+    this.palTex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, this.palTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(256 * 4));
+  }
+
+  setFilter(nearest) {
+    this.nearest = nearest;
+    const gl = this.gl;
+    const f = nearest ? gl.NEAREST : gl.LINEAR;
+    gl.bindTexture(gl.TEXTURE_2D, this.fbTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, f);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, f);
+  }
+
+  setScanlines(amount) {
+    this.scanlines = amount;
+  }
+
+  present(wasmMemU8, frame) {
+    const gl = this.gl;
+    const { fbPtr, width, height, bpp, pitch, paletteRGBA, paletteDirty } = frame;
+    if (!fbPtr || width <= 0 || height <= 0) return;
+
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+
+    if (paletteDirty && paletteRGBA) {
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.palTex);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 256, 1, gl.RGBA, gl.UNSIGNED_BYTE, paletteRGBA);
+    }
+
+    const bytesPerPx = bpp === 32 ? 4 : 1;
+    const rowBytes = width * bytesPerPx;
+    let pixels;
+    if (pitch === rowBytes) {
+      pixels = wasmMemU8.subarray(fbPtr, fbPtr + rowBytes * height);
+    } else {
+      if (!this.rowScratch || this.rowScratch.length < rowBytes * height) {
+        this.rowScratch = new Uint8Array(rowBytes * height);
+      }
+      for (let y = 0; y < height; y++) {
+        this.rowScratch.set(
+          wasmMemU8.subarray(fbPtr + y * pitch, fbPtr + y * pitch + rowBytes),
+          y * rowBytes,
+        );
+      }
+      pixels = this.rowScratch.subarray(0, rowBytes * height);
+    }
+
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, frame.topDown === false);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.fbTex);
+
+    const internalFmt = bpp === 32 ? gl.RGBA : this.isWebGL2 ? gl.R8 : gl.LUMINANCE;
+    const fmt = bpp === 32 ? gl.RGBA : this.isWebGL2 ? gl.RED : gl.LUMINANCE;
+
+    if (this.fbWidth !== width || this.fbHeight !== height || this.fbBpp !== bpp) {
+      this.fbWidth = width;
+      this.fbHeight = height;
+      this.fbBpp = bpp;
+      gl.texImage2D(gl.TEXTURE_2D, 0, internalFmt, width, height, 0, fmt, gl.UNSIGNED_BYTE, pixels);
+    } else {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, fmt, gl.UNSIGNED_BYTE, pixels);
+    }
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+
+    this.draw();
+  }
+
+  draw() {
+    const gl = this.gl;
+    if (!this.fbWidth || !this.fbHeight) return;
+    gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+    gl.useProgram(this.prog);
+    gl.uniform1i(this.uFb, 0);
+    gl.uniform1i(this.uPal, 1);
+    gl.uniform1i(this.uMode, this.fbBpp === 32 ? 1 : 0);
+    gl.uniform1f(this.uScanlines, this.scanlines);
+    gl.uniform2f(this.uRes, this.fbWidth, this.fbHeight);
+
+    if (this.isWebGL2) {
+      gl.bindVertexArray(this.vao);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    } else {
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
+      gl.enableVertexAttribArray(this.aPos);
+      gl.vertexAttribPointer(this.aPos, 2, gl.FLOAT, false, 0, 0);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
+  }
+}

@@ -1,0 +1,583 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SMAC Win32 → WASM + WebGL2 Live Runner</title>
+  <link rel="icon" href="data:," />
+  <script src="https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js"></script>
+  <style>
+    html, body {
+      background: #070d14;
+      color: #dbeafe;
+      font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+    }
+    canvas#glCanvas {
+      image-rendering: pixelated;
+      cursor: crosshair;
+      touch-action: none;
+    }
+    .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+  </style>
+</head>
+<body class="min-h-screen flex flex-col">
+  <header class="border-b border-slate-800 bg-slate-950/90 backdrop-blur px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
+    <div class="flex items-center gap-3 min-w-0">
+      <div class="w-8 h-8 rounded bg-gradient-to-br from-cyan-500 to-rose-600 flex items-center justify-center font-bold text-xs tracking-tight text-white shrink-0">AC</div>
+      <div class="min-w-0">
+        <div class="text-sm font-semibold tracking-tight truncate">Sid Meier's Alpha Centauri · Win32 → WASM + WebGL2</div>
+        <div id="statusSubtitle" class="text-xs text-slate-400 mono truncate">Ready — mount your SMAC install or auto-load from local dev server</div>
+      </div>
+    </div>
+
+    <div class="flex flex-wrap items-center gap-2 text-xs">
+      <button id="btnAutoLoad" class="px-3 py-1.5 rounded bg-cyan-600 hover:bg-cyan-500 text-white font-medium transition">Load Local SMAC</button>
+      <label class="px-3 py-1.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 cursor-pointer transition">
+        Mount SMAC Folder
+        <input id="folderInput" type="file" webkitdirectory multiple class="hidden" />
+      </label>
+      <label class="flex items-center gap-1.5 px-2 py-1 rounded bg-slate-900 border border-slate-800 text-slate-300 cursor-pointer">
+        <input id="chkDDraw" type="checkbox" checked class="accent-cyan-500" />
+        DirectDraw=1
+      </label>
+      <button id="btnRunPause" class="px-3 py-1.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 disabled:opacity-40" disabled>Pause</button>
+      <button id="btnSendEnter" class="px-2.5 py-1.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 disabled:opacity-40" disabled>Enter</button>
+      <button id="btnFullscreen" class="px-2.5 py-1.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700" title="Toggle Fullscreen">Fullscreen</button>
+      <button id="btnExportSaves" class="px-2.5 py-1.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 disabled:opacity-40" disabled title="Download .sav files from VFS">Export Saves</button>
+      <button id="btnReset" class="px-2.5 py-1.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 disabled:opacity-40" disabled>Reset</button>
+    </div>
+  </header>
+
+  <main class="flex-1 flex flex-col items-center justify-start p-4 gap-3">
+    <div id="progressWrap" class="hidden w-full max-w-[1060px] bg-slate-900 border border-slate-800 rounded px-3 py-2 text-xs">
+      <div class="flex items-center justify-between mb-1">
+        <span id="progressLabel" class="text-slate-300 mono">Loading…</span>
+        <span id="progressPct" class="text-cyan-400 mono">0%</span>
+      </div>
+      <div class="w-full h-1.5 bg-slate-800 rounded overflow-hidden">
+        <div id="progressBar" class="h-full bg-cyan-500 transition-all duration-150" style="width: 0%"></div>
+      </div>
+    </div>
+
+    <div id="canvasContainer" class="w-full max-w-[1060px] bg-black border border-slate-800 rounded-lg overflow-hidden shadow-2xl relative flex items-center justify-center">
+      <canvas id="glCanvas" width="1024" height="768" tabindex="0" class="w-full max-h-full aspect-[4/3] block outline-none object-contain"></canvas>
+      <div id="overlayPrompt" class="absolute inset-0 flex flex-col items-center justify-center bg-slate-950/85 text-center p-6 gap-3">
+        <div class="text-lg font-semibold text-slate-100">Win32 → WebAssembly JIT Runner</div>
+        <div class="text-sm text-slate-400 max-w-md">
+          No copyrighted game files are bundled here. Click <strong class="text-cyan-400">Load Local SMAC</strong> to stream your local dev mount or <strong class="text-slate-200">Mount SMAC Folder</strong> to run your own copy directly in WebAssembly + WebGL2.
+        </div>
+      </div>
+    </div>
+
+    <!-- Live telemetry strip -->
+    <div class="w-full max-w-[1060px] grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2 text-xs mono">
+      <div class="bg-slate-900/80 border border-slate-800 rounded px-2.5 py-1.5">
+        <div class="text-[10px] text-slate-500 uppercase">FPS</div>
+        <div id="statFps" class="text-cyan-400 font-semibold">0</div>
+      </div>
+      <div class="bg-slate-900/80 border border-slate-800 rounded px-2.5 py-1.5">
+        <div class="text-[10px] text-slate-500 uppercase">Surface</div>
+        <div id="statRes" class="text-slate-200 font-semibold">—</div>
+      </div>
+      <div class="bg-slate-900/80 border border-slate-800 rounded px-2.5 py-1.5">
+        <div class="text-[10px] text-slate-500 uppercase">Frames</div>
+        <div id="statFrames" class="text-slate-200 font-semibold">0</div>
+      </div>
+      <div class="bg-slate-900/80 border border-slate-800 rounded px-2.5 py-1.5">
+        <div class="text-[10px] text-slate-500 uppercase">JIT Regions</div>
+        <div id="statRegions" class="text-emerald-400 font-semibold">0</div>
+      </div>
+      <div class="bg-slate-900/80 border border-slate-800 rounded px-2.5 py-1.5">
+        <div class="text-[10px] text-slate-500 uppercase">IA-32 Insns</div>
+        <div id="statInsns" class="text-slate-200 font-semibold">0</div>
+      </div>
+      <div class="bg-slate-900/80 border border-slate-800 rounded px-2.5 py-1.5">
+        <div class="text-[10px] text-slate-500 uppercase">x87 FPU</div>
+        <div id="statX87" class="text-amber-400 font-semibold">0</div>
+      </div>
+      <div class="bg-slate-900/80 border border-slate-800 rounded px-2.5 py-1.5">
+        <div class="text-[10px] text-slate-500 uppercase">EIP</div>
+        <div id="statEip" class="text-slate-300 font-semibold">0x00000000</div>
+      </div>
+    </div>
+
+    <!-- Collapsible Trace Drawer -->
+    <details class="w-full max-w-[1060px] bg-slate-900/80 border border-slate-800 rounded-lg text-xs">
+      <summary class="px-3 py-2 cursor-pointer font-medium text-slate-300 select-none">Win32 API Trace &amp; Debug Log</summary>
+      <div class="border-t border-slate-800 p-3 grid grid-cols-1 md:grid-cols-2 gap-3">
+        <pre id="traceView" class="mono text-[11px] text-slate-300 bg-slate-950 border border-slate-800 rounded p-2 max-h-56 overflow-auto whitespace-pre"></pre>
+        <pre id="debugView" class="mono text-[11px] text-amber-200 bg-slate-950 border border-slate-800 rounded p-2 max-h-56 overflow-auto whitespace-pre"></pre>
+      </div>
+    </details>
+  </main>
+
+  <script type="module">
+    import { CPU_STATUS, WebGLPresenter, createSmacSession } from '../src/index.js';
+
+    const el = (id) => document.getElementById(id);
+    const canvas = el('glCanvas');
+    const debugLines = [];
+
+    function logDebug(msg) {
+      debugLines.push(msg);
+      if (debugLines.length > 200) debugLines.shift();
+      el('debugView').textContent = debugLines.join('\n');
+    }
+
+    window.addEventListener('error', (ev) => logDebug('ERROR: ' + (ev.message || ev.error)));
+    window.addEventListener('unhandledrejection', (ev) => logDebug('UNHANDLED: ' + (ev.reason?.message || ev.reason)));
+
+    const presenter = new WebGLPresenter(canvas);
+
+    let session = null;
+    let running = false;
+    let rafId = 0;
+    let lastFrameW = 1024;
+    let lastFrameH = 768;
+    let framesInWindow = 0;
+    let fpsTimer = performance.now();
+
+    function setProgress(show, label = '', pct = 0) {
+      el('progressWrap').classList.toggle('hidden', !show);
+      if (show) {
+        el('progressLabel').textContent = label;
+        el('progressPct').textContent = `${Math.round(pct)}%`;
+        el('progressBar').style.width = `${Math.min(100, Math.max(0, pct))}%`;
+      }
+    }
+
+    function updateStats() {
+      if (!session) return;
+      const r = session.getRegisters();
+      const js = session.jitEngine ? session.jitEngine.stats : { compiledRegions: 0, x87Calls: 0 };
+      el('statFrames').textContent = String(session.runtime.frameCount);
+      el('statRegions').textContent = String(js.compiledRegions);
+      el('statInsns').textContent = (r.instsExecuted / 1e6).toFixed(2) + 'M';
+      el('statX87').textContent = String(js.x87Calls);
+      el('statEip').textContent = '0x' + (r.eip >>> 0).toString(16).padStart(8, '0');
+      el('traceView').textContent = session.runtime.importantTrace
+        .slice(-40)
+        .map((c) => `#${c.seq} ${c.dll}!${c.name}(${c.args.slice(0, 3).join(', ')}) => ${c.ret}`)
+        .join('\n');
+    }
+
+    async function bootWithFiles(exeBytes, fileMap, label) {
+      if (rafId) cancelAnimationFrame(rafId);
+      running = false;
+      debugLines.length = 0;
+      el('overlayPrompt').classList.add('hidden');
+      el('statusSubtitle').textContent = `Booting ${label} (${(exeBytes.length / 1048576).toFixed(2)} MiB, ${fileMap.size} mounted files)…`;
+
+      const useDD = el('chkDDraw').checked ? 1 : 0;
+      const iniOverride = `[Alpha Centauri]\nDirectDraw=${useDD}\nds3d=0\neax=0\nVideo Mode=1024\nDisableOpeningMovie=1\n`;
+
+      const byBase = new Map();
+      for (const [rel, bytes] of fileMap.entries()) {
+        const base = rel.split('/').pop().toLowerCase();
+        if (!byBase.has(base)) byBase.set(base, { rel, bytes });
+      }
+
+      // Register SMAC's own shipped TrueType fonts so GDI TextOutA renders authentic proportional typography
+      if (typeof FontFace !== 'undefined' && document.fonts) {
+        const fontDefs = [
+          { file: 'arialn.ttf', family: 'Arial Narrow', weight: '400', style: 'normal' },
+          { file: 'arialnb.ttf', family: 'Arial Narrow', weight: '700', style: 'normal' },
+          { file: 'arialni.ttf', family: 'Arial Narrow', weight: '400', style: 'italic' },
+          { file: 'arialnbi.ttf', family: 'Arial Narrow', weight: '700', style: 'italic' },
+          { file: 'alphc___.ttf', family: 'Alpha Centauri', weight: '400', style: 'normal' },
+        ];
+        const loads = [];
+        for (const def of fontDefs) {
+          const hit = byBase.get(def.file);
+          if (!hit?.bytes?.length) continue;
+          try {
+            const copy = hit.bytes.slice();
+            const face = new FontFace(def.family, copy.buffer, { weight: def.weight, style: def.style });
+            loads.push(face.load().then((loaded) => document.fonts.add(loaded)));
+          } catch (err) {
+            logDebug(`FontFace load skipped (${def.file}): ${err.message}`);
+          }
+        }
+        if (loads.length) {
+          const results = await Promise.allSettled(loads);
+          const okCount = results.filter((r) => r.status === 'fulfilled').length;
+          logDebug(`Loaded ${okCount}/${loads.length} SMAC TrueType font face(s).`);
+        }
+      }
+
+      const fsProvider = {
+        readFile(winPath) {
+          const cleaned = (winPath || '')
+            .replace(/\\/g, '/')
+            .replace(/^[A-Za-z]:\/*/, '')
+            .replace(/^smac\//i, '')
+            .replace(/^\.\//, '')
+            .toLowerCase();
+          if (fileMap.has(cleaned)) return fileMap.get(cleaned);
+          const base = cleaned.split('/').pop();
+          const hit = byBase.get(base);
+          return hit ? hit.bytes : null;
+        },
+        listFiles() {
+          const out = [];
+          for (const [rel, bytes] of fileMap.entries()) {
+            out.push({ path: rel, name: rel.split('/').pop(), size: bytes.length });
+          }
+          return out;
+        },
+      };
+
+      session = await createSmacSession(exeBytes, {
+        useJit: true,
+        maxRegionBlocks: 192,
+        fsProvider,
+        vfsFiles: { 'Alpha Centauri.ini': iniOverride },
+        onDebugPrint: logDebug,
+        onPresent: (frame, memU8) => {
+          lastFrameW = frame.width;
+          lastFrameH = frame.height;
+          if (canvas.width !== frame.width || canvas.height !== frame.height) {
+            canvas.width = frame.width;
+            canvas.height = frame.height;
+          }
+          el('statRes').textContent = `${frame.width}×${frame.height}×${frame.bpp}`;
+          presenter.present(memU8, frame);
+          framesInWindow++;
+        },
+      });
+
+      const rep = session.transpiled.compatReport;
+      el('statusSubtitle').textContent = `${label} · ${rep.coveragePct}% Win32 API coverage (${rep.implemented} impl, ${rep.stubbed} stub, ${rep.missing} missing)`;
+      el('btnRunPause').disabled = false;
+      el('btnSendEnter').disabled = false;
+      el('btnExportSaves').disabled = false;
+      el('btnReset').disabled = false;
+      el('btnRunPause').textContent = 'Pause';
+      running = true;
+      framesInWindow = 0;
+      fpsTimer = performance.now();
+      setProgress(false);
+      canvas.focus();
+      scheduleTick();
+    }
+
+    function scheduleTick() {
+      if (!running || !session) return;
+      rafId = requestAnimationFrame(() => {
+        if (!running || !session) return;
+        const isBooting = session.runtime.frameCount < 14;
+        const wallCapMs = isBooting ? 45 : 14;
+        const sliceBudget = isBooting ? 3000000 : 1200000;
+        const tStart = performance.now();
+        let st = CPU_STATUS.RUNNING;
+        let iters = 0;
+        while (iters < 24) {
+          const fcBefore = session.runtime.frameCount;
+          st = session.runFrame(sliceBudget);
+          iters++;
+          if (st === CPU_STATUS.HALTED || st === CPU_STATUS.UNMAPPED_EIP || st === CPU_STATUS.UNIMPLEMENTED_OP) {
+            break;
+          }
+          const fcChanged = session.runtime.frameCount !== fcBefore;
+          if (st === CPU_STATUS.YIELD_FRAME && (fcChanged || (!isBooting && session.runtime.msgQueue.length === 0))) {
+            break;
+          }
+          if (performance.now() - tStart >= wallCapMs) break;
+        }
+        const now = performance.now();
+        if (now - fpsTimer >= 400) {
+          el('statFps').textContent = String(Math.round((framesInWindow * 1000) / (now - fpsTimer)));
+          framesInWindow = 0;
+          fpsTimer = now;
+          updateStats();
+          if (isBooting) {
+            const r = session.getRegisters();
+            const regions = session.jitEngine ? session.jitEngine.stats.compiledRegions : 0;
+            el('statusSubtitle').textContent = `Booting terran.exe… ${session.runtime.frameCount} frames · ${regions} JIT regions · ${(r.instsExecuted / 1e6).toFixed(0)}M insns`;
+          } else if (el('statusSubtitle').textContent.startsWith('Booting')) {
+            const r = session.getRegisters();
+            const regions = session.jitEngine ? session.jitEngine.stats.compiledRegions : 0;
+            el('statusSubtitle').textContent = `Running terran.exe · ${session.runtime.frameCount} frames · ${regions} JIT regions · ${(r.instsExecuted / 1e6).toFixed(0)}M insns`;
+          }
+        }
+        if (st === CPU_STATUS.HALTED || st === CPU_STATUS.UNMAPPED_EIP || st === CPU_STATUS.UNIMPLEMENTED_OP) {
+          running = false;
+          el('btnRunPause').textContent = 'Run';
+          const r = session.getRegisters();
+          logDebug(`STOPPED status=${st} eip=0x${r.eip.toString(16)} fault=0x${r.lastFaultVa.toString(16)}`);
+          updateStats();
+          return;
+        }
+        scheduleTick();
+      });
+    }
+
+    async function loadFromLocalServer() {
+      setProgress(true, 'Fetching local SMAC manifest…', 5);
+      const res = await fetch('/api/smac/manifest');
+      const manifest = await res.json();
+      if (!manifest.available) {
+        setProgress(false);
+        el('statusSubtitle').textContent = 'Local SMAC directory not available — use Mount SMAC Folder instead';
+        return;
+      }
+      const files = manifest.files;
+      const exeEntry = files.find((f) => f.name.toLowerCase() === 'terran.exe');
+      if (!exeEntry) {
+        setProgress(false);
+        el('statusSubtitle').textContent = 'terran.exe not found in local manifest';
+        return;
+      }
+      const fileMap = new Map();
+      let loaded = 0;
+      let exeBytes = null;
+      const concurrency = 12;
+      let idx = 0;
+      async function worker() {
+        while (idx < files.length) {
+          const f = files[idx++];
+          const resp = await fetch('/smac_files/' + f.rel.split('/').map(encodeURIComponent).join('/'));
+          if (resp.ok) {
+            const bytes = new Uint8Array(await resp.arrayBuffer());
+            fileMap.set(f.rel.toLowerCase(), bytes);
+            if (f.name.toLowerCase() === 'terran.exe') exeBytes = bytes;
+          }
+          loaded++;
+          if (loaded % 10 === 0 || loaded === files.length) {
+            setProgress(true, `Preloading ${loaded}/${files.length} files…`, (loaded / files.length) * 100);
+          }
+        }
+      }
+      await Promise.all(Array.from({ length: concurrency }, worker));
+      await bootWithFiles(exeBytes, fileMap, 'terran.exe');
+    }
+
+    el('btnAutoLoad').addEventListener('click', () => {
+      loadFromLocalServer().catch((err) => {
+        setProgress(false);
+        logDebug('Auto-load error: ' + err.message);
+        el('statusSubtitle').textContent = 'Load failed: ' + err.message;
+      });
+    });
+
+    el('folderInput').addEventListener('change', async (ev) => {
+      const list = [...(ev.target.files || [])];
+      if (!list.length) return;
+      setProgress(true, `Reading ${list.length} local files…`, 5);
+      const fileMap = new Map();
+      let exeBytes = null;
+      let done = 0;
+      for (const f of list) {
+        const rel = (f.webkitRelativePath || f.name).replace(/^[^/]+\//, '');
+        if (rel.toLowerCase().startsWith('movies/')) { done++; continue; }
+        const bytes = new Uint8Array(await f.arrayBuffer());
+        fileMap.set(rel.toLowerCase(), bytes);
+        if (f.name.toLowerCase() === 'terran.exe') exeBytes = bytes;
+        done++;
+        if (done % 25 === 0 || done === list.length) {
+          setProgress(true, `Reading ${done}/${list.length} files…`, (done / list.length) * 100);
+        }
+      }
+      if (!exeBytes) {
+        setProgress(false);
+        el('statusSubtitle').textContent = 'No terran.exe found in selected folder';
+        return;
+      }
+      await bootWithFiles(exeBytes, fileMap, 'terran.exe (user folder)');
+    });
+
+    el('btnRunPause').addEventListener('click', () => {
+      if (!session) return;
+      running = !running;
+      el('btnRunPause').textContent = running ? 'Pause' : 'Run';
+      if (running) {
+        canvas.focus();
+        scheduleTick();
+      }
+    });
+
+    el('btnSendEnter').addEventListener('click', () => {
+      if (!session) return;
+      session.runtime.pushKey(0x0D, true);
+      session.runtime.pushMessage(0x0102, 0x0D, 1);
+      session.runtime.pushKey(0x0D, false);
+      canvas.focus();
+    });
+
+    el('btnFullscreen').addEventListener('click', () => {
+      const container = el('canvasContainer');
+      if (document.fullscreenElement) {
+        document.exitFullscreen?.();
+      } else {
+        container.requestFullscreen?.();
+      }
+      canvas.focus();
+    });
+
+    el('btnExportSaves').addEventListener('click', () => {
+      if (!session) return;
+      const saves = [];
+      for (const [key, entry] of session.runtime.vfs.entries()) {
+        if (/\.sav$/i.test(key) && entry?.bytes?.length) {
+          saves.push({ name: entry.name || key.split('/').pop(), bytes: entry.bytes });
+        }
+      }
+      if (!saves.length) {
+        logDebug('No .sav files found in VFS yet (save in-game first with Ctrl+S).');
+        el('statusSubtitle').textContent = 'No .sav files in VFS yet — press Ctrl+S in-game to save';
+        return;
+      }
+      for (const s of saves) {
+        const blob = new Blob([s.bytes], { type: 'application/octet-stream' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = s.name;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
+      el('statusSubtitle').textContent = `Exported ${saves.length} save file(s): ${saves.map((s) => s.name).join(', ')}`;
+    });
+
+    el('btnReset').addEventListener('click', () => {
+      if (!session) return;
+      session.reset();
+      running = true;
+      el('btnRunPause').textContent = 'Pause';
+      canvas.focus();
+      scheduleTick();
+    });
+
+    // Full Win32 Mouse & Double-Click Forwarding
+    function canvasCoords(ev) {
+      const rect = canvas.getBoundingClientRect();
+      return {
+        x: Math.max(0, Math.min(lastFrameW - 1, Math.round(((ev.clientX - rect.left) / rect.width) * lastFrameW))),
+        y: Math.max(0, Math.min(lastFrameH - 1, Math.round(((ev.clientY - rect.top) / rect.height) * lastFrameH))),
+      };
+    }
+    function mouseModFlags(ev) {
+      let flags = 0;
+      if (ev.buttons & 1) flags |= 0x0001; // MK_LBUTTON
+      if (ev.buttons & 2) flags |= 0x0002; // MK_RBUTTON
+      if (ev.shiftKey) flags |= 0x0004;    // MK_SHIFT
+      if (ev.ctrlKey) flags |= 0x0008;     // MK_CONTROL
+      if (ev.buttons & 4) flags |= 0x0010; // MK_MBUTTON
+      return flags;
+    }
+    const lastClick = {
+      0: { t: 0, x: -999, y: -999 },
+      2: { t: 0, x: -999, y: -999 },
+    };
+    let activeMouseButton = -1;
+    canvas.addEventListener('mousemove', (ev) => {
+      if (!session) return;
+      const p = canvasCoords(ev);
+      session.runtime.pushMouseMove(p.x, p.y, mouseModFlags(ev));
+    });
+    canvas.addEventListener('mousedown', (ev) => {
+      if (!session) return;
+      canvas.focus();
+      const p = canvasCoords(ev);
+      const lParam = ((p.y & 0xFFFF) << 16) | (p.x & 0xFFFF);
+      const now = performance.now();
+      const prev = lastClick[ev.button];
+      const isDbl = prev && (now - prev.t <= 400) && Math.hypot(p.x - prev.x, p.y - prev.y) <= 6;
+      activeMouseButton = ev.button;
+      if (isDbl && (ev.button === 0 || ev.button === 2)) {
+        prev.t = 0;
+        const msg = ev.button === 0 ? 0x0203 : 0x0206; // WM_LBUTTONDBLCLK / WM_RBUTTONDBLCLK
+        session.runtime.mouseX = p.x;
+        session.runtime.mouseY = p.y;
+        session.runtime.keyState[ev.button === 0 ? 0x01 : 0x02] = 0x80;
+        session.runtime.pushMessage(msg, mouseModFlags(ev) | (ev.button === 0 ? 1 : 2), lParam);
+      } else {
+        if (prev) { prev.t = now; prev.x = p.x; prev.y = p.y; }
+        session.runtime.pushMouseButton(ev.button, true, p.x, p.y);
+      }
+    });
+    window.addEventListener('mouseup', (ev) => {
+      if (!session || activeMouseButton === -1) return;
+      const btn = ev.button;
+      if (btn === activeMouseButton) activeMouseButton = -1;
+      const p = canvasCoords(ev);
+      session.runtime.pushMouseButton(btn, false, p.x, p.y);
+    });
+    canvas.addEventListener('contextmenu', (ev) => ev.preventDefault());
+
+    // Full Win32 Keyboard Forwarding (Numpad, F1-F12, Arrows, Modifiers, WM_CHAR)
+    const CODE_TO_VK = {
+      Numpad0: 0x60, Numpad1: 0x61, Numpad2: 0x62, Numpad3: 0x63, Numpad4: 0x64,
+      Numpad5: 0x65, Numpad6: 0x66, Numpad7: 0x67, Numpad8: 0x68, Numpad9: 0x69,
+      NumpadMultiply: 0x6A, NumpadAdd: 0x6B, NumpadSubtract: 0x6D, NumpadDecimal: 0x6E,
+      NumpadDivide: 0x6F, NumpadEnter: 0x0D,
+      ShiftLeft: 0x10, ShiftRight: 0x10,
+      ControlLeft: 0x11, ControlRight: 0x11,
+      AltLeft: 0x12, AltRight: 0x12,
+      Enter: 0x0D, Backspace: 0x08, Tab: 0x09, Escape: 0x1B, Space: 0x20,
+      PageUp: 0x21, PageDown: 0x22, End: 0x23, Home: 0x24,
+      ArrowLeft: 0x25, ArrowUp: 0x26, ArrowRight: 0x27, ArrowDown: 0x28,
+      Insert: 0x2D, Delete: 0x2E,
+      F1: 0x70, F2: 0x71, F3: 0x72, F4: 0x73, F5: 0x74, F6: 0x75,
+      F7: 0x76, F8: 0x77, F9: 0x78, F10: 0x79, F11: 0x7A, F12: 0x7B,
+    };
+    function resolveVk(ev) {
+      return CODE_TO_VK[ev.code] || ev.keyCode || 0;
+    }
+    function syncModifiers(ev) {
+      if (!session) return;
+      session.runtime.keyState[0x10] = ev.shiftKey ? 0x80 : 0;
+      session.runtime.keyState[0x11] = ev.ctrlKey ? 0x80 : 0;
+      session.runtime.keyState[0x12] = ev.altKey ? 0x80 : 0;
+    }
+    function isTextInputFocused() {
+      const tag = document.activeElement?.tagName;
+      return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+    }
+    window.addEventListener('keydown', (ev) => {
+      if (!session || isTextInputFocused()) return;
+      const vk = resolveVk(ev);
+      if (!vk) return;
+      if (!(ev.ctrlKey && (ev.key === 'r' || ev.key === 'R' || ev.key === 'i' || ev.key === 'I')) && vk !== 0x7B) {
+        ev.preventDefault();
+      }
+      syncModifiers(ev);
+      session.runtime.pushKey(vk, true);
+      if (vk === 0x0D || vk === 0x08 || vk === 0x09 || vk === 0x1B) {
+        session.runtime.pushMessage(0x0102, vk, 1);
+      } else if (ev.key.length === 1 && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
+        session.runtime.pushMessage(0x0102, ev.key.charCodeAt(0), 1);
+      }
+    });
+    window.addEventListener('keyup', (ev) => {
+      if (!session || isTextInputFocused()) return;
+      const vk = resolveVk(ev);
+      if (!vk) return;
+      syncModifiers(ev);
+      session.runtime.pushKey(vk, false);
+    });
+    window.addEventListener('blur', () => {
+      if (!session) return;
+      session.runtime.keyState.fill(0);
+    });
+
+    // Expose debug handle for automated verification
+    window.__smacPlayer = {
+      loadFromLocalServer,
+      getStatus: () => ({
+        running,
+        frameCount: session?.runtime?.frameCount || 0,
+        regs: session?.getRegisters() || null,
+        jitStats: session?.jitEngine?.stats || null,
+        canvasW: canvas.width,
+        canvasH: canvas.height,
+        heapMb: session ? Number((session.runtime.heapPtr / 1048576).toFixed(1)) : 0,
+      }),
+    };
+  </script>
+</body>
+</html>

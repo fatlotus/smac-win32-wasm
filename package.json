@@ -1,0 +1,16 @@
+{
+  "name": "smac-win32-wasm",
+  "version": "0.1.0",
+  "description": "Win32 PE32 (IA-32) to WebAssembly + JavaScript + WebGL2 transpiler prototype for Sid Meier's Alpha Centauri",
+  "type": "module",
+  "main": "src/index.js",
+  "bin": {
+    "smac-transpile": "bin/smac-transpile.js"
+  },
+  "scripts": {
+    "test": "node --test tests/transpiler.test.js",
+    "build:samples": "node scripts/generate_samples.js",
+    "build:workbench": "node scripts/build_standalone_html.js"
+  },
+  "license": "MIT"
+}
