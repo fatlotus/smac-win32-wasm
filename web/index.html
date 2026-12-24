@@ -1,0 +1,708 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sid Meier's Alpha Centauri</title>
+  <link rel="icon" href="data:," />
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100vw;
+      height: 100vh;
+      overflow: hidden;
+      background: #000;
+      color: #dbeafe;
+      font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    #glCanvas {
+      width: 100vw;
+      height: 100vh;
+      display: block;
+      object-fit: contain;
+      image-rendering: pixelated;
+      outline: none;
+      touch-action: none;
+      background: #000;
+    }
+    #gateScreen, #loadingScreen {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background:
+        radial-gradient(circle at 22% 24%, rgba(251, 191, 36, 0.16), transparent 34%),
+        radial-gradient(circle at 78% 72%, rgba(34, 211, 238, 0.18), transparent 40%),
+        #050a10;
+      z-index: 20;
+    }
+    .hidden { display: none !important; }
+    .card {
+      width: min(460px, calc(100vw - 32px));
+      padding: 36px 32px;
+      border: 1px solid rgba(56, 189, 248, 0.28);
+      border-radius: 16px;
+      background: rgba(7, 14, 23, 0.92);
+      box-shadow: 0 24px 80px rgba(0, 0, 0, 0.72);
+      text-align: center;
+    }
+    h1 {
+      margin: 0 0 8px;
+      font-size: 24px;
+      letter-spacing: 0.04em;
+      font-weight: 600;
+      color: #f0f9ff;
+    }
+    .subtitle {
+      margin: 0 0 24px;
+      font-size: 13px;
+      line-height: 1.5;
+      color: #94a3b8;
+    }
+    .dropzone {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      padding: 28px 20px;
+      border: 1.5px dashed rgba(56, 189, 248, 0.42);
+      border-radius: 12px;
+      background: rgba(15, 23, 42, 0.65);
+      cursor: pointer;
+      transition: border-color 140ms ease, background 140ms ease;
+    }
+    .dropzone:hover, .dropzone.dragover {
+      border-color: #38bdf8;
+      background: rgba(14, 116, 144, 0.22);
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 10px 20px;
+      border-radius: 8px;
+      background: #0284c7;
+      color: #fff;
+      font-size: 14px;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+    }
+    .hint {
+      font-size: 12px;
+      color: #94a3b8;
+      line-height: 1.45;
+    }
+    .error {
+      margin-top: 14px;
+      font-size: 12.5px;
+      color: #fca5a5;
+      min-height: 18px;
+    }
+    .progressWrap {
+      width: min(380px, calc(100vw - 48px));
+      text-align: center;
+    }
+    .progressTitle {
+      margin: 0 0 12px;
+      font-size: 14px;
+      letter-spacing: 0.04em;
+      color: #bae6fd;
+    }
+    .barTrack {
+      width: 100%;
+      height: 6px;
+      border-radius: 999px;
+      background: rgba(30, 41, 59, 0.9);
+      overflow: hidden;
+    }
+    .barFill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, #0284c7, #22d3ee);
+      transition: width 120ms ease;
+    }
+    .progressMeta {
+      margin-top: 8px;
+      font-size: 12px;
+      color: #64748b;
+    }
+    #movieOverlay {
+      position: fixed;
+      inset: 0;
+      background: #000;
+      z-index: 30;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    #moviePlayer {
+      width: 100vw;
+      height: 100vh;
+      object-fit: contain;
+      display: block;
+      background: #000;
+    }
+    #movieHint {
+      position: fixed;
+      bottom: 18px;
+      right: 22px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: rgba(0, 0, 0, 0.62);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      color: rgba(241, 245, 249, 0.85);
+      font-size: 12px;
+      pointer-events: none;
+      transition: opacity 400ms ease;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="glCanvas" width="1024" height="768" tabindex="0"></canvas>
+
+  <div id="gateScreen" class="hidden">
+    <div class="card">
+      <h1>Sid Meier's Alpha Centauri</h1>
+      <p class="subtitle">Select your copy of <strong>terran.exe</strong> to verify ownership and launch.</p>
+      <label id="dropzone" class="dropzone">
+        <span class="btn">Select terran.exe to Play</span>
+        <span class="hint">Your file stays on your device — only cryptographic challenge hashes are verified.</span>
+        <input id="exeInput" type="file" accept=".exe" class="hidden" />
+      </label>
+      <div id="gateError" class="error"></div>
+    </div>
+  </div>
+
+  <div id="loadingScreen">
+    <div class="progressWrap">
+      <div id="loadingTitle" class="progressTitle">Checking session…</div>
+      <div class="barTrack"><div id="loadingBar" class="barFill"></div></div>
+      <div id="loadingMeta" class="progressMeta"></div>
+    </div>
+  </div>
+
+  <div id="movieOverlay" class="hidden">
+    <video id="moviePlayer" playsinline preload="auto"></video>
+    <div id="movieHint">Click or Esc to skip</div>
+  </div>
+
+  <script type="module">
+    import {
+      CPU_STATUS,
+      WebGLPresenter,
+      createLocalStorageSaveStore,
+      createSmacSession,
+    } from '../src/index.js';
+    import { computeClientProof } from '../src/auth_protocol.js';
+    import { gunzipBytes, unpackFiles } from '../src/asset_pack.js';
+
+    const el = (id) => document.getElementById(id);
+    const canvas = el('glCanvas');
+    const gateScreen = el('gateScreen');
+    const loadingScreen = el('loadingScreen');
+    const movieOverlay = el('movieOverlay');
+    const moviePlayer = el('moviePlayer');
+    const movieHint = el('movieHint');
+
+    const presenter = new WebGLPresenter(canvas);
+    const saveStore = createLocalStorageSaveStore();
+
+    let session = null;
+    let running = false;
+    let movieActive = false;
+    let movieFinishFn = null;
+    let movieHintTimer = 0;
+    let rafId = 0;
+    let lastFrameW = 1024;
+    let lastFrameH = 768;
+    let availableMovies = new Set();
+
+    function setLoading(title, pct = 0, meta = '') {
+      gateScreen.classList.add('hidden');
+      loadingScreen.classList.remove('hidden');
+      el('loadingTitle').textContent = title;
+      el('loadingBar').style.width = `${Math.max(0, Math.min(100, pct))}%`;
+      el('loadingMeta').textContent = meta;
+    }
+
+    function showGate(errMsg = '') {
+      loadingScreen.classList.add('hidden');
+      gateScreen.classList.remove('hidden');
+      el('gateError').textContent = errMsg;
+    }
+
+    function showGame() {
+      gateScreen.classList.add('hidden');
+      loadingScreen.classList.add('hidden');
+      canvas.focus();
+    }
+
+    function playMovieOverlay(movieName) {
+      const normalized = String(movieName || '').toLowerCase();
+      if (!normalized || (availableMovies.size > 0 && !availableMovies.has(normalized))) {
+        return;
+      }
+      if (movieActive) return;
+      movieActive = true;
+      running = false;
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+
+      const done = () => {
+        if (!movieActive) return;
+        movieActive = false;
+        movieFinishFn = null;
+        if (movieHintTimer) {
+          clearTimeout(movieHintTimer);
+          movieHintTimer = 0;
+        }
+        try {
+          moviePlayer.pause();
+          moviePlayer.removeAttribute('src');
+          moviePlayer.load();
+        } catch {
+          // ignore
+        }
+        movieOverlay.classList.add('hidden');
+        running = true;
+        canvas.focus();
+        scheduleTick();
+      };
+      movieFinishFn = done;
+
+      movieOverlay.classList.remove('hidden');
+      movieHint.style.opacity = '1';
+      movieHint.textContent = 'Click or Esc to skip';
+      moviePlayer.muted = false;
+      moviePlayer.src = `/api/game/movies/${encodeURIComponent(normalized)}.mp4`;
+      moviePlayer.onended = done;
+      moviePlayer.onerror = done;
+
+      const p = moviePlayer.play();
+      if (p && typeof p.then === 'function') {
+        p.then(() => {
+          movieHintTimer = setTimeout(() => { movieHint.style.opacity = '0'; }, 2800);
+        }).catch(() => {
+          moviePlayer.muted = true;
+          movieHint.textContent = 'Click for sound · Esc to skip';
+          moviePlayer.play().catch(done);
+        });
+      }
+    }
+
+    movieOverlay.addEventListener('click', () => {
+      if (!movieActive) return;
+      if (moviePlayer.muted) {
+        moviePlayer.muted = false;
+        movieHint.textContent = 'Click or Esc to skip';
+        movieHintTimer = setTimeout(() => { movieHint.style.opacity = '0'; }, 2200);
+        return;
+      }
+      movieFinishFn?.();
+    });
+
+    async function fetchAndGunzip(url, onBytes) {
+      const resp = await fetch(url, { credentials: 'same-origin' });
+      if (!resp.ok) {
+        const err = new Error(`Asset fetch failed (${resp.status})`);
+        err.status = resp.status;
+        throw err;
+      }
+      const buf = new Uint8Array(await resp.arrayBuffer());
+      onBytes?.(buf.length);
+      return gunzipBytes(buf);
+    }
+
+    async function loadFontsFromMap(byBase) {
+      if (typeof FontFace === 'undefined' || !document.fonts) return;
+      const fontDefs = [
+        { file: 'arialn.ttf', family: 'Arial Narrow', weight: '400', style: 'normal' },
+        { file: 'arialnb.ttf', family: 'Arial Narrow', weight: '700', style: 'normal' },
+        { file: 'arialni.ttf', family: 'Arial Narrow', weight: '400', style: 'italic' },
+        { file: 'arialnbi.ttf', family: 'Arial Narrow', weight: '700', style: 'italic' },
+        { file: 'alphc___.ttf', family: 'Alpha Centauri', weight: '400', style: 'normal' },
+      ];
+      const loads = [];
+      for (const def of fontDefs) {
+        const hit = byBase.get(def.file);
+        if (!hit?.bytes?.length) continue;
+        try {
+          const copy = hit.bytes.slice();
+          const face = new FontFace(def.family, copy.buffer, { weight: def.weight, style: def.style });
+          loads.push(face.load().then((loaded) => document.fonts.add(loaded)));
+        } catch {
+          // ignore
+        }
+      }
+      if (loads.length) await Promise.allSettled(loads);
+    }
+
+    async function launchGame(localExeBytes = null) {
+      setLoading('Loading manifest…', 5);
+      const manifestResp = await fetch('/api/game/manifest', { credentials: 'same-origin' });
+      if (manifestResp.status === 401) {
+        showGate();
+        return;
+      }
+      if (!manifestResp.ok) {
+        throw new Error(`Manifest request failed (${manifestResp.status})`);
+      }
+      const manifest = await manifestResp.json();
+      availableMovies = new Set((manifest.movies || []).map((m) => String(m.name || m).toLowerCase()));
+
+      const totalGz =
+        (manifest.corePacks || []).reduce((s, p) => s + (p.size || 0), 0) +
+        (manifest.wasmBundles || []).reduce((s, b) => s + (b.size || 0), 0) +
+        (localExeBytes ? 0 : (manifest.pe?.size || 0));
+      let downloaded = 0;
+      const onChunk = (n) => {
+        downloaded += n;
+        const pct = totalGz > 0 ? 8 + (downloaded / totalGz) * 82 : 50;
+        setLoading(
+          'Downloading Alpha Centauri…',
+          pct,
+          `${(downloaded / 1048576).toFixed(1)} / ${(totalGz / 1048576).toFixed(1)} MiB`,
+        );
+      };
+
+      const pePromise = localExeBytes
+        ? Promise.resolve(localExeBytes)
+        : fetchAndGunzip(`/api/game/pack/${encodeURIComponent(manifest.pe.file)}`, onChunk);
+
+      const corePromises = (manifest.corePacks || []).map((p) =>
+        fetchAndGunzip(`/api/game/pack/${encodeURIComponent(p.file)}`, onChunk).then(unpackFiles),
+      );
+      const wasmPromises = (manifest.wasmBundles || []).map((b) =>
+        fetchAndGunzip(`/api/game/wasm/${encodeURIComponent(b.file)}`, onChunk),
+      );
+
+      const [exeBytes, unpackedPacks, precompiledBundles] = await Promise.all([
+        pePromise,
+        Promise.all(corePromises),
+        Promise.all(wasmPromises),
+      ]);
+
+      setLoading('Preparing WebAssembly runtime…', 94);
+
+      const fileMap = new Map();
+      const byBase = new Map();
+      for (const files of unpackedPacks) {
+        for (const f of files) {
+          const rel = f.path.toLowerCase();
+          fileMap.set(rel, f.bytes);
+          const base = rel.split('/').pop();
+          if (!byBase.has(base)) byBase.set(base, { rel, bytes: f.bytes });
+        }
+      }
+
+      await loadFontsFromMap(byBase);
+
+      const savedVfs = saveStore.loadAll();
+      const iniContent = `[Alpha Centauri]\nDirectDraw=1\nds3d=0\neax=0\nVideo Mode=1024\nDisableOpeningMovie=${availableMovies.has('opening') ? 0 : 1}\n`;
+      const vfsFiles = {
+        ...savedVfs,
+        'Alpha Centauri.ini': savedVfs['alpha centauri.ini'] || iniContent,
+      };
+      if (typeof vfsFiles['Alpha Centauri.ini'] === 'string' && !/DisableOpeningMovie=/i.test(vfsFiles['Alpha Centauri.ini'])) {
+        vfsFiles['Alpha Centauri.ini'] += `\nDisableOpeningMovie=${availableMovies.has('opening') ? 0 : 1}\n`;
+      }
+
+      const fsProvider = {
+        readFile(winPath) {
+          const cleaned = (winPath || '')
+            .replace(/\\/g, '/')
+            .replace(/^[A-Za-z]:\/*/, '')
+            .replace(/^smac\//i, '')
+            .replace(/^\.\//, '')
+            .toLowerCase();
+          if (fileMap.has(cleaned)) return fileMap.get(cleaned);
+          const base = cleaned.split('/').pop();
+          const hit = byBase.get(base);
+          return hit ? hit.bytes : null;
+        },
+        listFiles() {
+          const out = [];
+          for (const [rel, bytes] of fileMap.entries()) {
+            out.push({ path: rel, name: rel.split('/').pop(), size: bytes.length });
+          }
+          return out;
+        },
+      };
+
+      session = await createSmacSession(exeBytes, {
+        useJit: true,
+        maxRegionBlocks: 192,
+        precompiledBundles,
+        fsProvider,
+        vfsFiles,
+        onVfsWrite: (rel, bytes) => saveStore.saveFile(rel, bytes),
+        onVfsDelete: (rel) => saveStore.deleteFile(rel),
+        onPlayMovie: (movieName) => playMovieOverlay(movieName),
+        onPresent: (frame, memU8) => {
+          lastFrameW = frame.width;
+          lastFrameH = frame.height;
+          if (canvas.width !== frame.width || canvas.height !== frame.height) {
+            canvas.width = frame.width;
+            canvas.height = frame.height;
+          }
+          presenter.present(memU8, frame);
+        },
+      });
+
+      showGame();
+      running = true;
+      scheduleTick();
+    }
+
+    function scheduleTick() {
+      if (!running || !session || movieActive) return;
+      rafId = requestAnimationFrame(() => {
+        if (!running || !session || movieActive) return;
+        const isBooting = session.runtime.frameCount < 14;
+        const wallCapMs = isBooting ? 45 : 14;
+        const sliceBudget = isBooting ? 3000000 : 1200000;
+        const tStart = performance.now();
+        let st = CPU_STATUS.RUNNING;
+        let iters = 0;
+        while (iters < 24 && !movieActive) {
+          const fcBefore = session.runtime.frameCount;
+          st = session.runFrame(sliceBudget);
+          iters++;
+          if (st === CPU_STATUS.HALTED || st === CPU_STATUS.UNMAPPED_EIP || st === CPU_STATUS.UNIMPLEMENTED_OP) {
+            break;
+          }
+          const fcChanged = session.runtime.frameCount !== fcBefore;
+          if (st === CPU_STATUS.YIELD_FRAME && (fcChanged || (!isBooting && session.runtime.msgQueue.length === 0))) {
+            break;
+          }
+          if (performance.now() - tStart >= wallCapMs) break;
+        }
+        if (movieActive) return;
+        if (st === CPU_STATUS.HALTED || st === CPU_STATUS.UNMAPPED_EIP || st === CPU_STATUS.UNIMPLEMENTED_OP) {
+          running = false;
+          return;
+        }
+        scheduleTick();
+      });
+    }
+
+    async function handleExeFile(file) {
+      if (!file) return;
+      try {
+        setLoading('Verifying ownership locally…', 15);
+        const exeBytes = new Uint8Array(await file.arrayBuffer());
+        const chalResp = await fetch('/api/auth/challenge', {
+          method: 'POST',
+          credentials: 'same-origin',
+        });
+        if (!chalResp.ok) {
+          showGate(`Unable to request verification challenge (${chalResp.status}).`);
+          return;
+        }
+        const challenge = await chalResp.json();
+        const proof = await computeClientProof(exeBytes, challenge);
+        setLoading('Checking cryptographic proof…', 55);
+        const verifyResp = await fetch('/api/auth/verify', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(proof),
+        });
+        if (!verifyResp.ok) {
+          let msg = 'That file did not match a supported copy of terran.exe.';
+          try {
+            const j = await verifyResp.json();
+            if (j?.error) msg = j.error;
+          } catch {
+            // ignore
+          }
+          showGate(msg);
+          return;
+        }
+        await launchGame(exeBytes);
+      } catch (err) {
+        showGate(err?.message || 'Verification failed.');
+      }
+    }
+
+    el('exeInput').addEventListener('change', (ev) => {
+      const file = ev.target.files?.[0];
+      ev.target.value = '';
+      if (file) handleExeFile(file);
+    });
+
+    const dropzone = el('dropzone');
+    dropzone.addEventListener('dragover', (ev) => {
+      ev.preventDefault();
+      dropzone.classList.add('dragover');
+    });
+    dropzone.addEventListener('dragleave', () => dropzone.classList.remove('dragover'));
+    dropzone.addEventListener('drop', (ev) => {
+      ev.preventDefault();
+      dropzone.classList.remove('dragover');
+      const file = ev.dataTransfer?.files?.[0];
+      if (file) handleExeFile(file);
+    });
+
+    // Full Win32 Mouse & Double-Click Forwarding (letterboxed object-fit: contain aware)
+    function canvasCoords(ev) {
+      const rect = canvas.getBoundingClientRect();
+      const aspect = lastFrameW / lastFrameH;
+      const boxAspect = rect.width / rect.height;
+      let renderW = rect.width;
+      let renderH = rect.height;
+      let offsetX = 0;
+      let offsetY = 0;
+      if (boxAspect > aspect) {
+        renderW = rect.height * aspect;
+        offsetX = (rect.width - renderW) / 2;
+      } else {
+        renderH = rect.width / aspect;
+        offsetY = (rect.height - renderH) / 2;
+      }
+      return {
+        x: Math.max(0, Math.min(lastFrameW - 1, Math.round(((ev.clientX - rect.left - offsetX) / renderW) * lastFrameW))),
+        y: Math.max(0, Math.min(lastFrameH - 1, Math.round(((ev.clientY - rect.top - offsetY) / renderH) * lastFrameH))),
+      };
+    }
+    function mouseModFlags(ev) {
+      let flags = 0;
+      if (ev.buttons & 1) flags |= 0x0001;
+      if (ev.buttons & 2) flags |= 0x0002;
+      if (ev.shiftKey) flags |= 0x0004;
+      if (ev.ctrlKey) flags |= 0x0008;
+      if (ev.buttons & 4) flags |= 0x0010;
+      return flags;
+    }
+    const lastClick = {
+      0: { t: 0, x: -999, y: -999 },
+      2: { t: 0, x: -999, y: -999 },
+    };
+    let activeMouseButton = -1;
+    canvas.addEventListener('mousemove', (ev) => {
+      if (!session || movieActive) return;
+      const p = canvasCoords(ev);
+      session.runtime.pushMouseMove(p.x, p.y, mouseModFlags(ev));
+    });
+    canvas.addEventListener('mousedown', (ev) => {
+      if (!session || movieActive) return;
+      canvas.focus();
+      const p = canvasCoords(ev);
+      const lParam = ((p.y & 0xFFFF) << 16) | (p.x & 0xFFFF);
+      const now = performance.now();
+      const prev = lastClick[ev.button];
+      const isDbl = prev && (now - prev.t <= 400) && Math.hypot(p.x - prev.x, p.y - prev.y) <= 6;
+      activeMouseButton = ev.button;
+      if (isDbl && (ev.button === 0 || ev.button === 2)) {
+        prev.t = 0;
+        const msg = ev.button === 0 ? 0x0203 : 0x0206;
+        session.runtime.mouseX = p.x;
+        session.runtime.mouseY = p.y;
+        session.runtime.keyState[ev.button === 0 ? 0x01 : 0x02] = 0x80;
+        session.runtime.pushMessage(msg, mouseModFlags(ev) | (ev.button === 0 ? 1 : 2), lParam);
+      } else {
+        if (prev) { prev.t = now; prev.x = p.x; prev.y = p.y; }
+        session.runtime.pushMouseButton(ev.button, true, p.x, p.y);
+      }
+    });
+    window.addEventListener('mouseup', (ev) => {
+      if (!session || activeMouseButton === -1) return;
+      const btn = ev.button;
+      if (btn === activeMouseButton) activeMouseButton = -1;
+      const p = canvasCoords(ev);
+      session.runtime.pushMouseButton(btn, false, p.x, p.y);
+    });
+    canvas.addEventListener('contextmenu', (ev) => ev.preventDefault());
+
+    const CODE_TO_VK = {
+      Numpad0: 0x60, Numpad1: 0x61, Numpad2: 0x62, Numpad3: 0x63, Numpad4: 0x64,
+      Numpad5: 0x65, Numpad6: 0x66, Numpad7: 0x67, Numpad8: 0x68, Numpad9: 0x69,
+      NumpadMultiply: 0x6A, NumpadAdd: 0x6B, NumpadSubtract: 0x6D, NumpadDecimal: 0x6E,
+      NumpadDivide: 0x6F, NumpadEnter: 0x0D,
+      ShiftLeft: 0x10, ShiftRight: 0x10,
+      ControlLeft: 0x11, ControlRight: 0x11,
+      AltLeft: 0x12, AltRight: 0x12,
+      Enter: 0x0D, Backspace: 0x08, Tab: 0x09, Escape: 0x1B, Space: 0x20,
+      PageUp: 0x21, PageDown: 0x22, End: 0x23, Home: 0x24,
+      ArrowLeft: 0x25, ArrowUp: 0x26, ArrowRight: 0x27, ArrowDown: 0x28,
+      Insert: 0x2D, Delete: 0x2E,
+      F1: 0x70, F2: 0x71, F3: 0x72, F4: 0x73, F5: 0x74, F6: 0x75,
+      F7: 0x76, F8: 0x77, F9: 0x78, F10: 0x79, F11: 0x7A, F12: 0x7B,
+    };
+    const resolveVk = (ev) => CODE_TO_VK[ev.code] || ev.keyCode || 0;
+    const syncModifiers = (ev) => {
+      if (!session) return;
+      session.runtime.keyState[0x10] = ev.shiftKey ? 0x80 : 0;
+      session.runtime.keyState[0x11] = ev.ctrlKey ? 0x80 : 0;
+      session.runtime.keyState[0x12] = ev.altKey ? 0x80 : 0;
+    };
+    window.addEventListener('keydown', (ev) => {
+      if (movieActive) {
+        if (ev.key === 'Escape' || ev.key === ' ' || ev.key === 'Enter') {
+          ev.preventDefault();
+          movieFinishFn?.();
+        }
+        return;
+      }
+      if (!session) return;
+      const vk = resolveVk(ev);
+      if (!vk) return;
+      if (!(ev.ctrlKey && (ev.key === 'r' || ev.key === 'R' || ev.key === 'i' || ev.key === 'I')) && vk !== 0x7B) {
+        ev.preventDefault();
+      }
+      syncModifiers(ev);
+      session.runtime.pushKey(vk, true);
+      if (vk === 0x0D || vk === 0x08 || vk === 0x09 || vk === 0x1B) {
+        session.runtime.pushMessage(0x0102, vk, 1);
+      } else if (ev.key.length === 1 && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
+        session.runtime.pushMessage(0x0102, ev.key.charCodeAt(0), 1);
+      }
+    });
+    window.addEventListener('keyup', (ev) => {
+      if (!session || movieActive) return;
+      const vk = resolveVk(ev);
+      if (!vk) return;
+      syncModifiers(ev);
+      session.runtime.pushKey(vk, false);
+    });
+    window.addEventListener('blur', () => {
+      if (session) session.runtime.keyState.fill(0);
+    });
+
+    window.__smacPlayer = {
+      getState: () => ({
+        running,
+        movieActive,
+        movieSrc: movieActive ? moviePlayer.currentSrc : '',
+        frameCount: session?.runtime?.frameCount || 0,
+        canvasW: canvas.width,
+        canvasH: canvas.height,
+        jitStats: session?.jitEngine?.stats || null,
+        saves: saveStore.listSaves(),
+      }),
+      skipMovie: () => movieFinishFn?.(),
+    };
+
+    // Boot: check existing HMAC session cookie
+    (async () => {
+      try {
+        const resp = await fetch('/api/auth/status', { credentials: 'same-origin' });
+        const data = resp.ok ? await resp.json() : { authenticated: false };
+        if (data?.authenticated) {
+          await launchGame(null);
+        } else {
+          showGate();
+        }
+      } catch (err) {
+        showGate('Unable to reach verification server.');
+      }
+    })();
+  </script>
+</body>
+</html>

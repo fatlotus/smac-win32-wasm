@@ -348,6 +348,11 @@ const STACK_INIT_ESP = 0x003FF000;
 // Default Win32 image base
 const DEFAULT_IMAGE_BASE = 0x00400000;
 
+// Dedicated block directory pool for precompiled AOT WASM region bundles
+// (sits safely between SMAC image end ~0x00A10000 and HEAP_BASE 0x02000000)
+const PRECOMPILED_DIR_ADDR = 0x01000000;
+const PRECOMPILED_DIR_END = 0x01F00000;
+
 // Dynamic guest heap (above SMAC image 0x00400000..0x00A10000)
 const HEAP_BASE = 0x02000000;
 
@@ -651,7 +656,7 @@ const WIN32_API_CATALOG = {
   },
 };
 
-return { WASM_PAGE_SIZE, INITIAL_WASM_PAGES, MAX_WASM_PAGES, CPU_STATE_ADDR, CPU_OFF, FPU_STATE_ADDR, FPU_OFF, EFLAGS, CPU_STATUS, TEB_BASE, THUNK_BASE, COM_THUNK_BASE, THUNK_END, CALLBACK_RET_VA, ENTRY_RET_VA, BLOCK_DIR_ADDR, BLOCK_DIR_POOL_END, STACK_BASE, STACK_INIT_ESP, DEFAULT_IMAGE_BASE, HEAP_BASE, REG32_NAMES, REG16_NAMES, REG8_NAMES, WIN32_API_CATALOG };
+return { WASM_PAGE_SIZE, INITIAL_WASM_PAGES, MAX_WASM_PAGES, CPU_STATE_ADDR, CPU_OFF, FPU_STATE_ADDR, FPU_OFF, EFLAGS, CPU_STATUS, TEB_BASE, THUNK_BASE, COM_THUNK_BASE, THUNK_END, CALLBACK_RET_VA, ENTRY_RET_VA, BLOCK_DIR_ADDR, BLOCK_DIR_POOL_END, STACK_BASE, STACK_INIT_ESP, DEFAULT_IMAGE_BASE, PRECOMPILED_DIR_ADDR, PRECOMPILED_DIR_END, HEAP_BASE, REG32_NAMES, REG16_NAMES, REG8_NAMES, WIN32_API_CATALOG };
 })();
 
 __MODS['pe32.js'] = (function() {
@@ -1776,6 +1781,9 @@ function recoverCFG(pe, mem, options = {}) {
   const maxBlockInsns = options.maxBlockInsns ?? 256;
   const skipCallbackScan = Boolean(options.skipCallbackScan);
   const excludeWritable = options.excludeWritable !== false;
+  const hookVas = options.hookVas
+    ? (options.hookVas instanceof Set ? options.hookVas : new Set([...options.hookVas].map((v) => v >>> 0)))
+    : null;
 
   const execRanges = pe.sections
     .filter((s) => s.isExecutable && (!excludeWritable || !s.isWritable) && s.virtualSize > 0)
@@ -1784,7 +1792,11 @@ function recoverCFG(pe, mem, options = {}) {
       end: (pe.imageBase + s.virtualAddress + Math.max(s.virtualSize, s.rawSize)) >>> 0,
     }));
 
-  const isInExec = (va) => execRanges.some((r) => va >= r.start && va < r.end);
+  const isInExec = (va) => {
+    const v = va >>> 0;
+    if (hookVas && hookVas.has(v)) return false;
+    return execRanges.some((r) => v >= r.start && v < r.end);
+  };
 
   const initialRoots = options.entryRoots && options.entryRoots.length > 0
     ? options.entryRoots.map((v) => v >>> 0)
@@ -5112,12 +5124,14 @@ function createDefaultPaletteRGBA() {
 }
 
 class Win32Runtime {
-  constructor({ memory, pe, fsProvider = null, onPresent = null, onDebugPrint = null }) {
+  constructor({ memory, pe, fsProvider = null, onPresent = null, onDebugPrint = null, onVfsWrite = null, onVfsDelete = null }) {
     this.memory = memory;
     this.pe = pe;
     this.fsProvider = fsProvider;
     this.onPresent = onPresent;
     this.onDebugPrint = onDebugPrint;
+    this.onVfsWrite = onVfsWrite;
+    this.onVfsDelete = onVfsDelete;
     this.wasmExports = null;
     this.execEngine = null;
 
@@ -5299,6 +5313,16 @@ class Win32Runtime {
 
   // --- VFS Helpers ---
 
+  normalizeVfsRel(pathStr) {
+    const cleaned = (pathStr || '')
+      .replace(/\\/g, '/')
+      .replace(/^[A-Za-z]:\/*/, '')
+      .replace(/^smac\//i, '')
+      .replace(/^\.\//, '')
+      .replace(/^\/+/, '');
+    return cleaned.split('/').filter((p) => p && p !== '.').join('/').toLowerCase();
+  }
+
   normalizeVfsName(pathStr) {
     const cleaned = (pathStr || '').replace(/\\/g, '/').replace(/^[A-Za-z]:/, '');
     const parts = cleaned.split('/').filter((p) => p && p !== '.');
@@ -5307,7 +5331,8 @@ class Win32Runtime {
 
   setVfsFile(name, bytes) {
     const norm = this.normalizeVfsName(name);
-    this.vfs.set(norm, { name: name.split(/[\\/]/).pop() || name, bytes: new Uint8Array(bytes) });
+    const rel = this.normalizeVfsRel(name) || norm;
+    this.vfs.set(norm, { name: name.split(/[\\/]/).pop() || name, rel, bytes: new Uint8Array(bytes) });
   }
 
   setVfsText(name, text) {
@@ -5321,7 +5346,8 @@ class Win32Runtime {
     if (this.fsProvider && typeof this.fsProvider.readFile === 'function') {
       const bytes = this.fsProvider.readFile(name);
       if (bytes) {
-        const entry = { name: (name || '').split(/[\\/]/).pop() || name, bytes: bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes) };
+        const rel = this.normalizeVfsRel(name) || norm;
+        const entry = { name: (name || '').split(/[\\/]/).pop() || name, rel, bytes: bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes) };
         this.vfs.set(norm, entry);
         return entry;
       }
@@ -6322,17 +6348,24 @@ class Win32Runtime {
       const access = rt.readArg(1);
       const creation = rt.readArg(4);
       let file = rt.getVfsFile(path);
+      let dirty = false;
       if (!file) {
         if (creation === 2 || creation === 4 || (access & 0x40000000)) {
           rt.setVfsFile(path, new Uint8Array(0));
           file = rt.getVfsFile(path);
+          dirty = true;
         } else {
           rt.lastError = 2; // ERROR_FILE_NOT_FOUND
           return rt.returnStdcall(7, 0xFFFFFFFF);
         }
+      } else if (creation === 2 || creation === 5) {
+        // CREATE_ALWAYS (2) or TRUNCATE_EXISTING (5)
+        file.bytes = new Uint8Array(0);
+        file.rel = rt.normalizeVfsRel(path) || file.rel;
+        dirty = true;
       }
       const handle = (rt.nextHandle += 4);
-      rt.openFiles.set(handle, { key: rt.normalizeVfsName(path), pos: 0 });
+      rt.openFiles.set(handle, { key: rt.normalizeVfsName(path), pos: 0, dirty });
       return rt.returnStdcall(7, handle);
     });
     reg('KERNEL32.dll', 'ReadFile', (rt) => {
@@ -6374,6 +6407,7 @@ class Win32Runtime {
       next.set(rt.u8.subarray(buf, buf + toWrite), f.pos);
       v.bytes = next;
       f.pos = endPos;
+      f.dirty = true;
       if (writtenOut) rt.dv.setUint32(writtenOut, toWrite, true);
       return rt.returnStdcall(5, 1);
     });
@@ -6401,7 +6435,14 @@ class Win32Runtime {
     });
     reg('KERNEL32.dll', 'CloseHandle', (rt) => {
       const h = rt.readArg(0);
-      rt.openFiles.delete(h);
+      const f = rt.openFiles.get(h);
+      if (f) {
+        rt.openFiles.delete(h);
+        if (f.dirty && typeof rt.onVfsWrite === 'function') {
+          const v = rt.vfs.get(f.key);
+          if (v) rt.onVfsWrite(v.rel || f.key, v.bytes);
+        }
+      }
       return rt.returnStdcall(1, 1);
     });
     reg('KERNEL32.dll', 'GetPrivateProfileIntA', (rt) => {
@@ -7518,7 +7559,22 @@ class Win32Runtime {
       return rt.returnStdcall(5, ptr);
     });
     reg('KERNEL32.dll', 'UnmapViewOfFile', (rt) => rt.returnStdcall(1, 1));
-    reg('KERNEL32.dll', 'SetEndOfFile', (rt) => rt.returnStdcall(1, 1));
+    reg('KERNEL32.dll', 'SetEndOfFile', (rt) => {
+      const f = rt.openFiles.get(rt.readArg(0));
+      if (!f) return rt.returnStdcall(1, 0);
+      const v = rt.vfs.get(f.key);
+      if (!v) return rt.returnStdcall(1, 0);
+      if (f.pos < v.bytes.length) {
+        v.bytes = v.bytes.slice(0, f.pos);
+        f.dirty = true;
+      } else if (f.pos > v.bytes.length) {
+        const next = new Uint8Array(f.pos);
+        next.set(v.bytes);
+        v.bytes = next;
+        f.dirty = true;
+      }
+      return rt.returnStdcall(1, 1);
+    });
     reg('KERNEL32.dll', 'FlushFileBuffers', (rt) => rt.returnStdcall(1, 1));
     reg('KERNEL32.dll', 'CreateEventA', (rt) => rt.returnStdcall(4, (rt.nextHandle += 4)));
     reg('KERNEL32.dll', 'SetEvent', (rt) => rt.returnStdcall(1, 1));
@@ -7529,7 +7585,20 @@ class Win32Runtime {
     reg('KERNEL32.dll', 'ExitThread', (rt) => rt.returnStdcall(1, 0));
     reg('KERNEL32.dll', 'WinExec', (rt) => rt.returnStdcall(2, 33));
     reg('KERNEL32.dll', 'CreateDirectoryA', (rt) => rt.returnStdcall(2, 1));
-    reg('KERNEL32.dll', 'DeleteFileA', (rt) => rt.returnStdcall(1, 1));
+    reg('KERNEL32.dll', 'DeleteFileA', (rt) => {
+      const rawPath = rt.readCString(rt.readArg(0), 260);
+      const key = rt.normalizeVfsName(rawPath);
+      const existing = rt.vfs.get(key);
+      if (existing) {
+        rt.vfs.delete(key);
+        if (typeof rt.onVfsDelete === 'function') {
+          rt.onVfsDelete(existing.rel || rt.normalizeVfsRel(rawPath) || key);
+        }
+        return rt.returnStdcall(1, 1);
+      }
+      rt.lastError = 2; // ERROR_FILE_NOT_FOUND
+      return rt.returnStdcall(1, 0);
+    });
     reg('KERNEL32.dll', 'MoveFileA', (rt) => rt.returnStdcall(2, 1));
     reg('KERNEL32.dll', 'FatalAppExitA', (rt) => {
       rt.debugLogs.push(`[FatalAppExit] ${rt.readCString(rt.readArg(1), 512)}`);
@@ -7877,7 +7946,10 @@ class Win32Runtime {
       const seen = new Set();
       const matches = [];
       for (const f of rt.vfs.values()) {
-        if (!dirPat && matchWildcard(basePat, f.name) && !seen.has(f.name.toLowerCase())) {
+        const fPath = (f.rel || f.name || '').replace(/\\/g, '/').toLowerCase();
+        const fDir = fPath.includes('/') ? fPath.slice(0, fPath.lastIndexOf('/')) : '';
+        const matchDir = !dirPat || fDir === dirPat;
+        if (matchDir && matchWildcard(basePat, f.name) && !seen.has(f.name.toLowerCase())) {
           seen.add(f.name.toLowerCase());
           matches.push({ name: f.name, size: f.bytes.length });
         }
@@ -7928,26 +8000,37 @@ return { WM, DEFAULT_ALPHA_CENTAURI_INI, createDefaultPaletteRGBA, Win32Runtime 
 
 __MODS['jit_engine.js'] = (function() {
 const { BLOCK_DIR_ADDR, BLOCK_DIR_POOL_END, CALLBACK_RET_VA, CPU_OFF, CPU_STATE_ADDR, CPU_STATUS, ENTRY_RET_VA, THUNK_BASE, THUNK_END } = __MODS['memory_layout.js'];
+const { parsePrecompiledBundle } = __MODS['aot_bundle.js'];
 const { compileCFGToWasm } = __MODS['wasm_codegen.js'];
 const { execX87 } = __MODS['x87_fpu.js'];
 const { decodeInstruction, recoverCFG } = __MODS['x86_decoder.js'];
 const { execOneInstruction } = __MODS['x86_interp.js'];
 
 /**
- * Demand-driven WASM region JIT + `_SELFMOD` interpreter engine.
- * Compiles contiguous basic-block regions on first entry using the shared linear memory
- * and dispatches writable executable sections (e.g. `_SELFMOD`) through `execOneInstruction`.
+ * Demand-driven WASM region JIT + precompiled SWPK loader + `_SELFMOD` interpreter engine.
  */
 class WasmJitEngine {
-  constructor({ pe, memory, runtime, maxRegionBlocks = 192 }) {
+  constructor({ pe, memory, runtime, maxRegionBlocks = 192, hooks = null, hookVas = null }) {
     this.pe = pe;
     this.memory = memory;
     this.runtime = runtime;
     this.maxRegionBlocks = maxRegionBlocks;
 
+    this.hooks = new Map();
+    if (hooks instanceof Map) {
+      for (const [va, fn] of hooks.entries()) this.hooks.set(va >>> 0, fn);
+    } else if (hooks && typeof hooks === 'object') {
+      for (const [va, fn] of Object.entries(hooks)) this.hooks.set(Number(va) >>> 0, fn);
+    }
+    this.hookVas = new Set(this.hooks.keys());
+    if (hookVas) {
+      for (const va of hookVas) this.hookVas.add(va >>> 0);
+    }
+
     this.dirCursor = BLOCK_DIR_ADDR;
     this.blockToRegion = new Map();
     this.regions = [];
+    this.precompiledRegions = [];
     this.execSections = pe.sections
       .filter((s) => s.isExecutable && Math.max(s.virtualSize, s.rawSize) > 0)
       .map((s) => ({
@@ -7968,6 +8051,10 @@ class WasmJitEngine {
       compiledBlocks: 0,
       compiledInsns: 0,
       wasmBytesTotal: 0,
+      precompiledRegionsLoaded: 0,
+      precompiledHits: 0,
+      precompiledInstantiations: 0,
+      hookCalls: 0,
       selfModSteps: 0,
       x87Calls: 0,
       interpCalls: 0,
@@ -7996,6 +8083,12 @@ class WasmJitEngine {
     };
   }
 
+  registerHook(va, fn) {
+    const v = va >>> 0;
+    this.hooks.set(v, fn);
+    this.hookVas.add(v);
+  }
+
   isExecutableVa(va) {
     const v = va >>> 0;
     for (const s of this.execSections) {
@@ -8022,6 +8115,39 @@ class WasmJitEngine {
     return this.runtime.alloc(aligned, 16) >>> 0;
   }
 
+  /**
+   * Load a binary SWPK v1 precompiled WASM region bundle.
+   * Regions are instantiated lazily on first execution to keep startup fast and memory low.
+   */
+  loadPrecompiledBundle(bundleBytes) {
+    const parsed = parsePrecompiledBundle(bundleBytes);
+    for (const r of parsed.regions) {
+      const region = {
+        id: this.regions.length,
+        entryVa: r.entryVa >>> 0,
+        blockDirAddr: r.blockDirAddr >>> 0,
+        blockCount: r.blockCount >>> 0,
+        insnCount: r.insnCount >>> 0,
+        wasmSizeBytes: r.wasmBytes.length,
+        wasmBytes: r.wasmBytes,
+        blockStartVas: r.blockStartVas,
+        instance: null,
+        precompiled: true,
+      };
+      this.regions.push(region);
+      this.precompiledRegions.push(region);
+      for (let i = 0; i < r.blockStartVas.length; i++) {
+        const startVa = r.blockStartVas[i] >>> 0;
+        if (!this.hookVas.has(startVa) && !this.blockToRegion.has(startVa)) {
+          this.blockToRegion.set(startVa, region);
+        }
+      }
+      this.stats.precompiledRegionsLoaded++;
+      this.stats.wasmBytesTotal += r.wasmBytes.length;
+    }
+    return parsed;
+  }
+
   compileRegion(entryVa) {
     const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
     const u8 = new Uint8Array(this.memory.buffer);
@@ -8030,6 +8156,7 @@ class WasmJitEngine {
       maxBlocks: this.maxRegionBlocks,
       skipCallbackScan: true,
       excludeWritable: true,
+      hookVas: this.hookVas,
     });
     if (!cfg.blocks.length) return null;
 
@@ -8057,11 +8184,12 @@ class WasmJitEngine {
       insnCount: cfg.insnCount,
       wasmSizeBytes: compiled.wasmBytes.length,
       instance,
+      precompiled: false,
     };
     this.regions.push(region);
     for (const blk of cfg.blocks) {
       const startVa = blk.startVa >>> 0;
-      if (!this.blockToRegion.has(startVa)) {
+      if (!this.hookVas.has(startVa) && !this.blockToRegion.has(startVa)) {
         this.blockToRegion.set(startVa, region);
       }
     }
@@ -8099,6 +8227,21 @@ class WasmJitEngine {
         return CPU_STATUS.HALTED;
       }
 
+      // Guest function hooks (e.g. SMAC PlayMovie @ 0x00407080)
+      const hookFn = this.hooks.get(eip);
+      if (hookFn) {
+        this.stats.hookCalls++;
+        status = hookFn(this.runtime, this);
+        dv = new DataView(this.memory.buffer);
+        if (status === undefined || status === null) {
+          status = dv.getUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, true);
+        } else {
+          dv.setUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, status, true);
+        }
+        budget--;
+        continue;
+      }
+
       // Win32 / COM thunk space
       if (eip >= THUNK_BASE && eip < THUNK_END) {
         status = this.runtime.dispatchThunk(eip);
@@ -8117,14 +8260,14 @@ class WasmJitEngine {
           this.stats.selfModSteps++;
           budget--;
           status = dv.getUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, true);
-          if (cur === CALLBACK_RET_VA || cur === ENTRY_RET_VA || (cur >= THUNK_BASE && cur < THUNK_END)) {
+          if (cur === CALLBACK_RET_VA || cur === ENTRY_RET_VA || this.hooks.has(cur) || (cur >= THUNK_BASE && cur < THUNK_END)) {
             break;
           }
         }
         continue;
       }
 
-      // Existing compiled WASM region?
+      // Existing precompiled or JITted WASM region?
       let region = this.blockToRegion.get(eip);
       if (!region) {
         if (!this.isExecutableVa(eip)) {
@@ -8135,13 +8278,35 @@ class WasmJitEngine {
         region = this.compileRegion(eip);
         dv = new DataView(this.memory.buffer);
         if (!region) {
-          // Single-step interpreter fallback if region compilation failed
           execOneInstruction(this.memory, eip, this.pe.importsByIatVa);
           dv = new DataView(this.memory.buffer);
           budget--;
           status = dv.getUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, true);
           continue;
         }
+      } else if (region.precompiled) {
+        if (!region.instance) {
+          try {
+            const mod = new WebAssembly.Module(region.wasmBytes);
+            region.instance = new WebAssembly.Instance(mod, this.wasmImports);
+            this.stats.precompiledInstantiations++;
+          } catch (err) {
+            this.stats.compileErrors++;
+            if (this.runtime.onDebugPrint) {
+              this.runtime.onDebugPrint(`[AOT] instantiate failed @ 0x${(region.entryVa >>> 0).toString(16)}: ${err.message}`);
+            }
+            region = this.compileRegion(eip);
+            dv = new DataView(this.memory.buffer);
+            if (!region) {
+              execOneInstruction(this.memory, eip, this.pe.importsByIatVa);
+              dv = new DataView(this.memory.buffer);
+              budget--;
+              status = dv.getUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, true);
+              continue;
+            }
+          }
+        }
+        this.stats.precompiledHits++;
       }
 
       this.stats.regionDispatches++;
@@ -8154,8 +8319,7 @@ class WasmJitEngine {
 
       if (status === CPU_STATUS.UNMAPPED_EIP) {
         const nextEip = dv.getUint32(CPU_STATE_ADDR + CPU_OFF.EIP, true);
-        if (this.isExecutableVa(nextEip) || nextEip === CALLBACK_RET_VA || nextEip === ENTRY_RET_VA || (nextEip >= THUNK_BASE && nextEip < THUNK_END)) {
-          // Cross-region transfer: clear fault and keep dispatching!
+        if (this.isExecutableVa(nextEip) || this.hooks.has(nextEip) || nextEip === CALLBACK_RET_VA || nextEip === ENTRY_RET_VA || (nextEip >= THUNK_BASE && nextEip < THUNK_END)) {
           status = CPU_STATUS.RUNNING;
           dv.setUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, CPU_STATUS.RUNNING, true);
         } else {
@@ -8171,11 +8335,28 @@ class WasmJitEngine {
     this.dirCursor = BLOCK_DIR_ADDR;
     this.blockToRegion.clear();
     this.regions = [];
+    let precompiledWasmBytes = 0;
+    for (const r of this.precompiledRegions) {
+      r.instance = null;
+      r.id = this.regions.length;
+      this.regions.push(r);
+      precompiledWasmBytes += r.wasmSizeBytes;
+      for (let i = 0; i < r.blockStartVas.length; i++) {
+        const startVa = r.blockStartVas[i] >>> 0;
+        if (!this.hookVas.has(startVa) && !this.blockToRegion.has(startVa)) {
+          this.blockToRegion.set(startVa, r);
+        }
+      }
+    }
     this.stats = {
       compiledRegions: 0,
       compiledBlocks: 0,
       compiledInsns: 0,
-      wasmBytesTotal: 0,
+      wasmBytesTotal: precompiledWasmBytes,
+      precompiledRegionsLoaded: this.precompiledRegions.length,
+      precompiledHits: 0,
+      precompiledInstantiations: 0,
+      hookCalls: 0,
       selfModSteps: 0,
       x87Calls: 0,
       interpCalls: 0,
@@ -8446,6 +8627,7 @@ const { execX87, initFpu } = __MODS['x87_fpu.js'];
 const { execOneInstruction } = __MODS['x86_interp.js'];
 const { decodeInstruction, recoverCFG } = __MODS['x86_decoder.js'];
 const { WasmJitEngine } = __MODS['jit_engine.js'];
+const { createPlayMovieHook, matchesSmacPlayMovieSignature, SMAC_MOVIE_SENTINEL_FILES, SMAC_PLAY_MOVIE_VA } = __MODS['cinematics.js'];
 
 
 /**
@@ -8511,6 +8693,8 @@ async function createSmacSession(peBytes, options = {}) {
       if (options.onPresent) options.onPresent(frame, runtime.u8);
     },
     onDebugPrint: options.onDebugPrint,
+    onVfsWrite: options.onVfsWrite,
+    onVfsDelete: options.onVfsDelete,
   });
 
   if (options.vfsFiles) {
@@ -8524,12 +8708,39 @@ async function createSmacSession(peBytes, options = {}) {
   let jitEngine = null;
 
   if (useJit) {
+    const hooks = new Map();
+    if (options.hooks instanceof Map) {
+      for (const [va, fn] of options.hooks.entries()) hooks.set(va >>> 0, fn);
+    } else if (options.hooks && typeof options.hooks === 'object') {
+      for (const [va, fn] of Object.entries(options.hooks)) hooks.set(Number(va) >>> 0, fn);
+    }
+
+    // Install SMAC PlayMovie hook when caller supplies onPlayMovie and signature matches retail terran.exe
+    if (typeof options.onPlayMovie === 'function') {
+      const probeMem = new Uint8Array(transpiled.pe.imageBase + transpiled.pe.sizeOfImage + 0x10000);
+      mapPE32IntoMemory(transpiled.pe, probeMem);
+      if (matchesSmacPlayMovieSignature(transpiled.pe, probeMem)) {
+        hooks.set(SMAC_PLAY_MOVIE_VA, createPlayMovieHook(options.onPlayMovie));
+        for (const sentinel of SMAC_MOVIE_SENTINEL_FILES) {
+          if (!runtime.vfs.has(runtime.normalizeVfsName(sentinel))) {
+            runtime.setVfsFile(sentinel, new Uint8Array([1]));
+          }
+        }
+      }
+    }
+
     jitEngine = new WasmJitEngine({
       pe: transpiled.pe,
       memory,
       runtime,
       maxRegionBlocks: options.maxRegionBlocks || 192,
+      hooks,
     });
+    if (Array.isArray(options.precompiledBundles)) {
+      for (const bundle of options.precompiledBundles) {
+        if (bundle && bundle.length) jitEngine.loadPrecompiledBundle(bundle);
+      }
+    }
     runtime.attachExecutionEngine(jitEngine);
   } else {
     const wasmModule = await WebAssembly.compile(transpiled.wasmBytes);
@@ -8626,7 +8837,7 @@ async function createSmacSession(peBytes, options = {}) {
   };
 }
 
-return { ...__MODS['memory_layout.js'], ...__MODS['pe32.js'], ...__MODS['x86_decoder.js'], ...__MODS['x87_fpu.js'], ...__MODS['x86_interp.js'], ...__MODS['gdi_font.js'], ...__MODS['jit_engine.js'], ...__MODS['wasm_binary.js'], ...__MODS['wasm_codegen.js'], ...__MODS['win32_runtime.js'], ...__MODS['webgl_renderer.js'], createSmacSession, transpilePE };
+return { ...__MODS['memory_layout.js'], ...__MODS['pe32.js'], ...__MODS['x86_decoder.js'], ...__MODS['x87_fpu.js'], ...__MODS['x86_interp.js'], ...__MODS['gdi_font.js'], ...__MODS['jit_engine.js'], ...__MODS['aot_bundle.js'], ...__MODS['save_storage.js'], ...__MODS['cinematics.js'], ...__MODS['wasm_binary.js'], ...__MODS['wasm_codegen.js'], ...__MODS['win32_runtime.js'], ...__MODS['webgl_renderer.js'], createSmacSession, transpilePE };
 })();
 
 window.SmacTranspiler = __MODS['index.js'];
