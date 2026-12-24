@@ -22,7 +22,7 @@ const args = Object.fromEntries(
 const gameDir = path.resolve(args.src || DEFAULT_GAME_DIR);
 const outDir = path.resolve(args.out || DEFAULT_OUT_DIR);
 const maxPrologues = Number(args.maxPrologues || 2500);
-const maxTotalRawBytes = Number(args.maxTotalRawBytes || 84 * 1024 * 1024);
+const maxTotalRawBytes = Number(args.maxTotalRawBytes || 108 * 1024 * 1024);
 
 function buildFsIndex(rootDir) {
   const byRel = new Map();
@@ -47,8 +47,11 @@ function buildFsIndex(rootDir) {
 
 async function collectHotSeeds(peBytes) {
   const { byRel, byBase } = buildFsIndex(gameDir);
+  const maxRegionBlocks = Number(args.maxRegionBlocks || 768);
   const session = await createSmacSession(peBytes, {
     useJit: true,
+    maxRegionBlocks,
+    traceEnabled: false,
     onPlayMovie: () => {},
     fsProvider: {
       readFile(winPath) {
@@ -83,10 +86,10 @@ async function collectHotSeeds(peBytes) {
     }
   };
 
-  const maxRegionBlocks = Number(args.maxRegionBlocks || 768);
   // Phase 1: Main Menu
   runSteps(120, 8000000, () => session.runtime.frameCount >= 14);
   runSteps(8, 2000000);
+  console.log(`  [phase 1 menu] fc=${session.runtime.frameCount} regions=${session.jitEngine.regions.length}`);
 
   const advance = (steps, msPerStep = 25, budget = 3000000) => {
     for (let i = 0; i < steps; i++) {
@@ -104,6 +107,7 @@ async function collectHotSeeds(peBytes) {
   advance(2, 20, 2000000);
   session.runtime.pushMouseButton(0, false, 825, 355);
   for (let i = 0; i < 200 && session.runtime.frameCount < 24; i++) advance(1, 20, 10000000);
+  console.log(`  [phase 2 planetfall] fc=${session.runtime.frameCount} regions=${session.jitEngine.regions.length}`);
 
   // Phase 3: Dismiss PLANETFALL! -> colony pod landing -> Base Name -> Tour -> live map
   session.runtime.pushKey(0x0D, true);
@@ -119,29 +123,162 @@ async function collectHotSeeds(peBytes) {
   session.runtime.pushMessage(0x0102, 0x1B, 1);
   session.runtime.pushKey(0x1B, false);
   advance(18, 30, 3000000);
+  console.log(`  [phase 3 post-dismiss] fc=${session.runtime.frameCount} regions=${session.jitEngine.regions.length}`);
 
-  // Phase 4: Interactive hotspots (mouse sweep, wheel zoom in/out, Base Screen open/close, right-click menu open/close)
-  for (let x = 200; x <= 700; x += 50) session.runtime.pushMouseMove(x, 300, 0);
-  advance(10, 20, 2000000);
-  session.runtime.pushMouseWheel(120, 512, 300, 0);
-  advance(8, 20, 2000000);
-  session.runtime.pushMouseWheel(-120, 512, 300, 0);
-  advance(8, 20, 2000000);
+  // Idle soak with 16ms timer steps so SMAC finishes crossing fc=22 -> live map
+  advance(40, 16, 2000000);
+  console.log(`  [phase 3b soak] fc=${session.runtime.frameCount} regions=${session.jitEngine.regions.length}`);
+
+  // Phase 4: Interactive hotspots (10-point mouse sweep, click, Escape, right-click, wheel zoom, MENU, B/Enter, F1)
+  const sweepPts = [
+    [160, 260], [260, 300], [375, 315], [500, 300], [625, 330],
+    [720, 300], [820, 280], [280, 560], [450, 560], [640, 560],
+  ];
+  for (const [sx, sy] of sweepPts) {
+    session.runtime.pushMouseMove(sx, sy, 0);
+    advance(2, 16, 2000000);
+  }
+  console.log(`  [phase 4a sweep] fc=${session.runtime.frameCount} regions=${session.jitEngine.regions.length}`);
+
+  // Left-click center map + advance -> Escape
   session.runtime.pushMouseMove(512, 300, 0);
   session.runtime.pushMouseButton(0, true, 512, 300);
   session.runtime.pushMouseButton(0, false, 512, 300);
-  advance(10, 20, 2000000);
+  advance(25, 16, 2000000);
   session.runtime.pushKey(0x1B, true);
   session.runtime.pushMessage(0x0102, 0x1B, 1);
   session.runtime.pushKey(0x1B, false);
-  advance(8, 20, 2000000);
+  advance(20, 16, 2000000);
+  console.log(`  [phase 4b click] fc=${session.runtime.frameCount} regions=${session.jitEngine.regions.length}`);
+
+  // Right-click context menu + advance -> Escape
   session.runtime.pushMouseButton(2, true, 512, 300);
   session.runtime.pushMouseButton(2, false, 512, 300);
-  advance(10, 20, 2000000);
+  advance(25, 16, 2000000);
   session.runtime.pushKey(0x1B, true);
   session.runtime.pushMessage(0x0102, 0x1B, 1);
   session.runtime.pushKey(0x1B, false);
-  advance(8, 20, 2000000);
+  advance(15, 16, 2000000);
+  console.log(`  [phase 4c rclick] fc=${session.runtime.frameCount} regions=${session.jitEngine.regions.length}`);
+
+  // Wheel zoom in / out
+  session.runtime.pushMouseWheel(120, 512, 300, 0);
+  advance(15, 16, 2000000);
+  session.runtime.pushMouseWheel(-120, 512, 300, 0);
+  advance(15, 16, 2000000);
+  console.log(`  [phase 4d wheel] fc=${session.runtime.frameCount} regions=${session.jitEngine.regions.length}`);
+
+  // MENU button + Escape
+  session.runtime.pushMouseMove(128, 560, 0);
+  session.runtime.pushMouseButton(0, true, 128, 560);
+  session.runtime.pushMouseButton(0, false, 128, 560);
+  advance(15, 16, 2000000);
+  session.runtime.pushKey(0x1B, true);
+  session.runtime.pushMessage(0x0102, 0x1B, 1);
+  session.runtime.pushKey(0x1B, false);
+  advance(15, 16, 2000000);
+  console.log(`  [phase 4e menu] fc=${session.runtime.frameCount} regions=${session.jitEngine.regions.length}`);
+
+  // Press B (found base with colony pod) -> Enter (accept name) -> Escape (close base screen)
+  session.runtime.pushKey(0x42, true);
+  session.runtime.pushMessage(0x0102, 0x62, 1);
+  session.runtime.pushKey(0x42, false);
+  advance(20, 16, 2000000);
+  session.runtime.pushKey(0x0D, true);
+  session.runtime.pushMessage(0x0102, 0x0D, 1);
+  session.runtime.pushKey(0x0D, false);
+  advance(25, 16, 2000000);
+  session.runtime.pushKey(0x1B, true);
+  session.runtime.pushMessage(0x0102, 0x1B, 1);
+  session.runtime.pushKey(0x1B, false);
+  advance(15, 16, 2000000);
+  console.log(`  [phase 4f base] fc=${session.runtime.frameCount} regions=${session.jitEngine.regions.length}`);
+
+  // Click center (512, 384) to select unit/base -> Escape
+  session.runtime.pushMouseMove(512, 384, 0);
+  session.runtime.pushMouseButton(0, true, 512, 384);
+  session.runtime.pushMouseButton(0, false, 512, 384);
+  advance(15, 16, 2000000);
+  session.runtime.pushKey(0x1B, true);
+  session.runtime.pushMessage(0x0102, 0x1B, 1);
+  session.runtime.pushKey(0x1B, false);
+  advance(10, 16, 2000000);
+  console.log(`  [phase 4g select] fc=${session.runtime.frameCount} regions=${session.jitEngine.regions.length}`);
+
+  // Press F1 (Datalinks / help) -> Escape
+  session.runtime.pushKey(0x70, true);
+  session.runtime.pushKey(0x70, false);
+  advance(10, 16, 2000000);
+  session.runtime.pushKey(0x1B, true);
+  session.runtime.pushMessage(0x0102, 0x1B, 1);
+  session.runtime.pushKey(0x1B, false);
+  advance(10, 16, 2000000);
+  console.log(`  [phase 4h f1] fc=${session.runtime.frameCount} regions=${session.jitEngine.regions.length}`);
+
+  // Phase 5: Post-fc=23 live-map gameplay (advances into fc=35+ to capture live UI & rendering)
+  advance(30, 16, 2000000);
+  console.log(`  [phase 5a live-idle] fc=${session.runtime.frameCount} regions=${session.jitEngine.regions.length}`);
+
+  // MENU + Escape
+  session.runtime.pushMouseMove(128, 560, 0);
+  session.runtime.pushMouseButton(0, true, 128, 560);
+  session.runtime.pushMouseButton(0, false, 128, 560);
+  advance(20, 16, 2000000);
+  session.runtime.pushKey(0x1B, true);
+  session.runtime.pushMessage(0x0102, 0x1B, 1);
+  session.runtime.pushKey(0x1B, false);
+  advance(20, 16, 2000000);
+  console.log(`  [phase 5b menu] fc=${session.runtime.frameCount} regions=${session.jitEngine.regions.length}`);
+
+  // F1 + Escape
+  session.runtime.pushKey(0x70, true);
+  session.runtime.pushKey(0x70, false);
+  advance(20, 16, 2000000);
+  session.runtime.pushKey(0x1B, true);
+  session.runtime.pushMessage(0x0102, 0x1B, 1);
+  session.runtime.pushKey(0x1B, false);
+  advance(20, 16, 2000000);
+  console.log(`  [phase 5c f1] fc=${session.runtime.frameCount} regions=${session.jitEngine.regions.length}`);
+
+  // Live-map mouse sweep + left-click + right-click + Escape
+  for (const [sx, sy] of [[250, 280], [400, 320], [512, 300], [650, 340], [780, 280]]) {
+    session.runtime.pushMouseMove(sx, sy, 0);
+    advance(2, 16, 2000000);
+  }
+  session.runtime.pushMouseMove(512, 300, 0);
+  session.runtime.pushMouseButton(0, true, 512, 300);
+  session.runtime.pushMouseButton(0, false, 512, 300);
+  advance(15, 16, 2000000);
+  session.runtime.pushMouseButton(2, true, 512, 300);
+  session.runtime.pushMouseButton(2, false, 512, 300);
+  advance(15, 16, 2000000);
+  session.runtime.pushKey(0x1B, true);
+  session.runtime.pushMessage(0x0102, 0x1B, 1);
+  session.runtime.pushKey(0x1B, false);
+  advance(10, 16, 2000000);
+  console.log(`  [phase 5d map-clicks] fc=${session.runtime.frameCount} regions=${session.jitEngine.regions.length}`);
+
+  // Live-map wheel zoom in/out
+  session.runtime.pushMouseWheel(120, 512, 300, 0);
+  advance(15, 16, 2000000);
+  session.runtime.pushMouseWheel(-120, 512, 300, 0);
+  advance(15, 16, 2000000);
+  console.log(`  [phase 5e wheel] fc=${session.runtime.frameCount} regions=${session.jitEngine.regions.length}`);
+
+  // Space / Enter + Escape
+  session.runtime.pushKey(0x20, true);
+  session.runtime.pushMessage(0x0102, 0x20, 1);
+  session.runtime.pushKey(0x20, false);
+  advance(10, 16, 2000000);
+  session.runtime.pushKey(0x0D, true);
+  session.runtime.pushMessage(0x0102, 0x0D, 1);
+  session.runtime.pushKey(0x0D, false);
+  advance(20, 16, 2000000);
+  session.runtime.pushKey(0x1B, true);
+  session.runtime.pushMessage(0x0102, 0x1B, 1);
+  session.runtime.pushKey(0x1B, false);
+  advance(10, 16, 2000000);
+  console.log(`  [phase 5f space-enter] fc=${session.runtime.frameCount} regions=${session.jitEngine.regions.length}`);
 
   const seedEntryVas = session.jitEngine.regions.map((r) => r.entryVa >>> 0);
   console.log(`Captured ${seedEntryVas.length} hot entry VAs across ${session.runtime.frameCount} frames (hookCalls=${session.jitEngine.stats.hookCalls}, maxRegionBlocks=${maxRegionBlocks})`);

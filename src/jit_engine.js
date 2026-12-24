@@ -253,6 +253,7 @@ export class WasmJitEngine {
   runSlice(maxBlocks = 2000000, deadlineMs = 0) {
     let budget = maxBlocks | 0;
     this._syncViews();
+    this.runtime.syncFastTime?.();
     const hasDeadline = deadlineMs > 0;
     const nowFn = hasDeadline ? (typeof performance !== 'undefined' ? () => performance.now() : () => Date.now()) : null;
     const cpuBase = CPU_STATE_ADDR >>> 2;
@@ -369,7 +370,7 @@ export class WasmJitEngine {
 
       this.stats.regionDispatches++;
       const blocksBefore = this._u32[iBlocks];
-      const stepBudget = hasDeadline && budget > 50000 ? 50000 : budget;
+      const stepBudget = hasDeadline && budget > 16000 ? 16000 : budget;
       status = region.instance.exports.run_slice(stepBudget);
       this._syncViews();
       const blocksAfter = this._u32[iBlocks];

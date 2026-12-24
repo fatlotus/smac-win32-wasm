@@ -5,11 +5,16 @@ import {
   CPU_STATE_ADDR,
   CPU_STATUS,
   ENTRY_RET_VA,
+  FAST_THUNK_OFF,
+  FAST_THUNK_OP,
+  FAST_THUNK_STATE_ADDR,
   INITIAL_WASM_PAGES,
   MAX_WASM_PAGES,
   TEB_BASE,
   THUNK_BASE,
   THUNK_END,
+  TLS_TABLE_ADDR,
+  TLS_TABLE_SLOTS,
 } from './memory_layout.js';
 import { ByteWriter, OP, VALTYPE, WasmModuleBuilder } from './wasm_binary.js';
 
@@ -30,7 +35,11 @@ class FuncEmitter {
   lget(idx) { this.w.u8(OP.local_get).uleb(idx); return this; }
   lset(idx) { this.w.u8(OP.local_set).uleb(idx); return this; }
   ltee(idx) { this.w.u8(OP.local_tee).uleb(idx); return this; }
+  gget(idx) { this.w.u8(OP.global_get).uleb(idx); return this; }
+  gset(idx) { this.w.u8(OP.global_set).uleb(idx); return this; }
   call(fnIdx) { this.w.u8(OP.call).uleb(fnIdx); return this; }
+  memCopy() { this.w.u8(0xFC).u8(0x0A).u8(0x00).u8(0x00); return this; }
+  memFill() { this.w.u8(0xFC).u8(0x0B).u8(0x00); return this; }
 
   callIndirect(typeIdx) {
     this.w.u8(OP.call_indirect).uleb(typeIdx).u8(0x00);
@@ -67,17 +76,28 @@ export function compileCFGToWasm(cfg, options = {}) {
   const fnX87Exec = mod.addImportedFunc('env', 'x87_exec', [VALTYPE.i32], [VALTYPE.i32]);
   const fnInterpOne = mod.addImportedFunc('env', 'interp_one', [VALTYPE.i32], [VALTYPE.i32]);
 
+  // Module-level mutable globals eliminate linear-memory CPU state traffic across functions & blocks
+  const G_REG_BASE = mod.addGlobal(VALTYPE.i32, true, 0);
+  for (let r = 1; r < 8; r++) mod.addGlobal(VALTYPE.i32, true, 0);
+  const G_EIP = mod.addGlobal(VALTYPE.i32, true, 0);
+  const G_EFLAGS = mod.addGlobal(VALTYPE.i32, true, 0);
+  const G_MEM_BYTES = mod.addGlobal(VALTYPE.i32, true, 0);
+  const G_BLOCKS = mod.addGlobal(VALTYPE.i32, true, 0);
+  const G_INSTS = mod.addGlobal(VALTYPE.i32, true, 0);
+  const G_NEXT_FN = mod.addGlobal(VALTYPE.i32, true, -1);
+  const G_NEXT_BLK = mod.addGlobal(VALTYPE.i32, true, 0);
+  const G_RET_VA = mod.addGlobal(VALTYPE.i32, true, 0);
+  const G_RET_FN = mod.addGlobal(VALTYPE.i32, true, -1);
+  const G_RET_BLK = mod.addGlobal(VALTYPE.i32, true, 0);
+
   // Helper function signatures
-  const typeVoidVoid = mod.addType([], []);
   const typeBlockFn = mod.addType([VALTYPE.i32, VALTYPE.i32], [VALTYPE.i32]);
 
-  // --- Internal helper functions ---
+  // --- Internal helper functions (using cached G_MEM_BYTES instead of memory.size) ---
 
-  // $safe_load32(addr) -> i32
   const fnSafeLoad32 = (() => {
     const e = new FuncEmitter();
-    // if addr u>= ((memory.size << 16) - 4) -> record fault? Actually allow 0..memLimit safely
-    e.lget(0).op(OP.memory_size).u8(0x00).i32(16).op(OP.i32_shl).i32(4).op(OP.i32_sub).op(OP.i32_le_u)
+    e.lget(0).gget(G_MEM_BYTES).i32(4).op(OP.i32_sub).op(OP.i32_le_u)
       .if_(VALTYPE.i32)
       .lget(0).load32(0)
       .else_()
@@ -88,7 +108,7 @@ export function compileCFGToWasm(cfg, options = {}) {
 
   const fnSafeLoad16 = (() => {
     const e = new FuncEmitter();
-    e.lget(0).op(OP.memory_size).u8(0x00).i32(16).op(OP.i32_shl).i32(2).op(OP.i32_sub).op(OP.i32_le_u)
+    e.lget(0).gget(G_MEM_BYTES).i32(2).op(OP.i32_sub).op(OP.i32_le_u)
       .if_(VALTYPE.i32)
       .lget(0).load16u(0)
       .else_()
@@ -99,7 +119,7 @@ export function compileCFGToWasm(cfg, options = {}) {
 
   const fnSafeLoad8 = (() => {
     const e = new FuncEmitter();
-    e.lget(0).op(OP.memory_size).u8(0x00).i32(16).op(OP.i32_shl).i32(1).op(OP.i32_sub).op(OP.i32_le_u)
+    e.lget(0).gget(G_MEM_BYTES).i32(1).op(OP.i32_sub).op(OP.i32_le_u)
       .if_(VALTYPE.i32)
       .lget(0).load8u(0)
       .else_()
@@ -110,9 +130,9 @@ export function compileCFGToWasm(cfg, options = {}) {
 
   const fnSafeStore32 = (() => {
     const e = new FuncEmitter();
-    e.lget(0).i32(0x100).op(OP.i32_ge_u)
-      .lget(0).op(OP.memory_size).u8(0x00).i32(16).op(OP.i32_shl).i32(4).op(OP.i32_sub).op(OP.i32_le_u)
-      .op(OP.i32_and)
+    // Single unsigned range check: (addr - 0x100) <=u (memBytes - 0x104)
+    e.lget(0).i32(0x100).op(OP.i32_sub)
+      .gget(G_MEM_BYTES).i32(0x104).op(OP.i32_sub).op(OP.i32_le_u)
       .if_()
       .lget(0).lget(1).store32(0)
       .end();
@@ -121,9 +141,8 @@ export function compileCFGToWasm(cfg, options = {}) {
 
   const fnSafeStore16 = (() => {
     const e = new FuncEmitter();
-    e.lget(0).i32(0x100).op(OP.i32_ge_u)
-      .lget(0).op(OP.memory_size).u8(0x00).i32(16).op(OP.i32_shl).i32(2).op(OP.i32_sub).op(OP.i32_le_u)
-      .op(OP.i32_and)
+    e.lget(0).i32(0x100).op(OP.i32_sub)
+      .gget(G_MEM_BYTES).i32(0x102).op(OP.i32_sub).op(OP.i32_le_u)
       .if_()
       .lget(0).lget(1).store16(0)
       .end();
@@ -132,9 +151,8 @@ export function compileCFGToWasm(cfg, options = {}) {
 
   const fnSafeStore8 = (() => {
     const e = new FuncEmitter();
-    e.lget(0).i32(0x100).op(OP.i32_ge_u)
-      .lget(0).op(OP.memory_size).u8(0x00).i32(16).op(OP.i32_shl).i32(1).op(OP.i32_sub).op(OP.i32_le_u)
-      .op(OP.i32_and)
+    e.lget(0).i32(0x100).op(OP.i32_sub)
+      .gget(G_MEM_BYTES).i32(0x101).op(OP.i32_sub).op(OP.i32_le_u)
       .if_()
       .lget(0).lget(1).store8(0)
       .end();
@@ -255,51 +273,6 @@ export function compileCFGToWasm(cfg, options = {}) {
     return mod.addFunction([VALTYPE.i32, VALTYPE.i32], [VALTYPE.i32], [], e.w.toUint8Array());
   })();
 
-  // $check_cc(cc, eflags) -> i32 (0 or 1)
-  const fnCheckCC = (() => {
-    const e = new FuncEmitter();
-    // Locals: 2=cf, 3=zf, 4=sf, 5=pf, 6=of
-    e.lget(1).i32(1).op(OP.i32_and).lset(2);
-    e.lget(1).i32(6).op(OP.i32_shr_u).i32(1).op(OP.i32_and).lset(3);
-    e.lget(1).i32(7).op(OP.i32_shr_u).i32(1).op(OP.i32_and).lset(4);
-    e.lget(1).i32(2).op(OP.i32_shr_u).i32(1).op(OP.i32_and).lset(5);
-    e.lget(1).i32(11).op(OP.i32_shr_u).i32(1).op(OP.i32_and).lset(6);
-
-    // 16-way nested br_table returning i32
-    // Wrap 16 blocks + default
-    const depthCount = 16;
-    e.block(VALTYPE.i32); // outer result
-    for (let i = 0; i < depthCount; i++) e.block(VALTYPE.void);
-    e.lget(0).i32(15).op(OP.i32_and);
-    e.w.u8(OP.br_table).uleb(16);
-    for (let i = 0; i < 16; i++) e.w.uleb(i);
-    e.w.uleb(0);
-
-    const retExpr = (emitFn, i) => {
-      e.end(); // close block i
-      emitFn();
-      e.br(depthCount - 1 - i);
-    };
-    retExpr(() => e.lget(6), 0); // O
-    retExpr(() => e.lget(6).i32(1).op(OP.i32_xor), 1); // NO
-    retExpr(() => e.lget(2), 2); // B/C
-    retExpr(() => e.lget(2).i32(1).op(OP.i32_xor), 3); // AE/NC
-    retExpr(() => e.lget(3), 4); // E/Z
-    retExpr(() => e.lget(3).i32(1).op(OP.i32_xor), 5); // NE/NZ
-    retExpr(() => e.lget(2).lget(3).op(OP.i32_or), 6); // BE
-    retExpr(() => e.lget(2).lget(3).op(OP.i32_or).i32(1).op(OP.i32_xor), 7); // A
-    retExpr(() => e.lget(4), 8); // S
-    retExpr(() => e.lget(4).i32(1).op(OP.i32_xor), 9); // NS
-    retExpr(() => e.lget(5), 10); // P
-    retExpr(() => e.lget(5).i32(1).op(OP.i32_xor), 11); // NP
-    retExpr(() => e.lget(4).lget(6).op(OP.i32_ne), 12); // L
-    retExpr(() => e.lget(4).lget(6).op(OP.i32_eq), 13); // GE
-    retExpr(() => e.lget(3).lget(4).lget(6).op(OP.i32_ne).op(OP.i32_or), 14); // LE
-    retExpr(() => e.lget(3).op(OP.i32_eqz).lget(4).lget(6).op(OP.i32_eq).op(OP.i32_and), 15); // G
-    e.end(); // outer result
-    return mod.addFunction([VALTYPE.i32, VALTYPE.i32], [VALTYPE.i32], [[5, VALTYPE.i32]], e.w.toUint8Array());
-  })();
-
   // Emit Block Directory Data Segment sorted by VA:
   // Record: [va: u32, tableFuncIdx: u32, localBlkIdx: u32] (12 bytes each)
   const sortedBlocks = [...cfg.blocks].sort((a, b) => a.startVa - b.startVa);
@@ -325,6 +298,93 @@ export function compileCFGToWasm(cfg, options = {}) {
     'STOSW', 'MOVSW',
     'SHLD', 'XADD', 'CMPXCHG', 'BSWAP',
   ]);
+
+  const ALL_ARITH_FLAG_WRITERS = new Set(['ADD', 'SUB', 'CMP', 'AND', 'OR', 'XOR', 'TEST', 'NEG']);
+  const FLAG_READERS = new Set([
+    'ADC', 'SBB', 'PUSHFD', 'LAHF', 'SAHF',
+    'CLC', 'STC', 'CMC', 'SCASB', 'SHRD',
+    'INC', 'DEC', 'SHL', 'SAL', 'SHR', 'SAR', 'ROL', 'ROR',
+    'BT', 'BTS', 'BTR', 'BTC', 'BSF', 'BSR',
+    'LOOPNE', 'LOOPE', 'X87',
+  ]);
+  const isCondReadOp = (insn, blk) => {
+    const op = insn.op;
+    if (op.startsWith('SET') && insn.cc !== null) return true;
+    if (op.startsWith('CMOV') && insn.cc !== null) return true;
+    if (op.startsWith('J') && blk.termKind === 'jcc') return true;
+    return false;
+  };
+  const readsFlagsConservatively = (insn, blk) => {
+    const op = insn.op;
+    if (isCondReadOp(insn, blk)) return true;
+    if (FLAG_READERS.has(op) || FALLBACK_OPS.has(op)) return true;
+    if (op === 'LOOPNE' || op === 'LOOPE' || op === 'JECXZ' || blk.termKind === 'jcc_special' && insn === blk.insns[blk.insns.length - 1]) return true;
+    return false;
+  };
+
+  // Precompute whether each block may read incoming arithmetic flags (CF/OF/ZF/SF/PF) on entry.
+  const entryReadsFlagsCache = new Map();
+  const blockReadsFlagsOnEntry = (blk) => {
+    const cached = entryReadsFlagsCache.get(blk.startVa);
+    if (cached !== undefined) return cached;
+    let reads = true;
+    for (let i = 0; i < blk.insns.length; i++) {
+      const insn = blk.insns[i];
+      if (readsFlagsConservatively(insn, blk)) {
+        reads = true;
+        break;
+      }
+      if (ALL_ARITH_FLAG_WRITERS.has(insn.op)) {
+        reads = false;
+        break;
+      }
+      const op = insn.op;
+      if (op === 'CALL' || op === 'RET' || op === 'JMP' || op === 'INT3' || op === 'UNKNOWN') {
+        reads = true;
+        break;
+      }
+    }
+    entryReadsFlagsCache.set(blk.startVa, reads);
+    return reads;
+  };
+
+  const computeFlagsLiveAfter = (blk) => {
+    const n = blk.insns.length;
+    const liveAfter = new Array(n);
+    let live = true;
+    if (blk.termKind === 'jcc') {
+      const t = cfg.blockByVa.get(blk.jumpTargetVa);
+      const f = cfg.blockByVa.get(blk.fallthroughVa);
+      if (t && f && !blockReadsFlagsOnEntry(t) && !blockReadsFlagsOnEntry(f)) {
+        live = false;
+      }
+    } else if (blk.termKind === 'jmp' && blk.jumpTargetVa !== null) {
+      const t = cfg.blockByVa.get(blk.jumpTargetVa);
+      if (t && !blockReadsFlagsOnEntry(t)) live = false;
+    } else if (blk.termKind === 'fallthrough' && blk.fallthroughVa !== null) {
+      const f = cfg.blockByVa.get(blk.fallthroughVa);
+      if (f && !blockReadsFlagsOnEntry(f)) live = false;
+    }
+    for (let i = n - 1; i >= 0; i--) {
+      const insn = blk.insns[i];
+      liveAfter[i] = live;
+      const op = insn.op;
+      if (ALL_ARITH_FLAG_WRITERS.has(op)) {
+        live = false;
+      } else if (isCondReadOp(insn, blk) || op === 'ADC' || op === 'SBB' || op === 'PUSHFD' ||
+                 op === 'LAHF' || op === 'SAHF' || op === 'CLC' || op === 'STC' || op === 'CMC' ||
+                 op === 'SCASB' || op === 'SHRD' || op === 'X87' || FALLBACK_OPS.has(op) ||
+                 op === 'LOOPNE' || op === 'LOOPE') {
+        live = true;
+      } else if ((op === 'INC' || op === 'DEC' || op === 'SHL' || op === 'SAL' || op === 'SHR' || op === 'SAR') && liveAfter[i]) {
+        // When live, INC/DEC preserve CF and shifts with count 0 preserve all flags.
+        live = true;
+      } else if (op === 'ROL' || op === 'ROR' || op === 'BT' || op === 'BTS' || op === 'BTR' || op === 'BTC' || op === 'BSF' || op === 'BSR') {
+        if (liveAfter[i]) live = true;
+      }
+    }
+    return liveAfter;
+  };
 
   // Compile each CFG function chunk + build WAT documentation
   const watByFunction = [];
@@ -366,23 +426,89 @@ export function compileCFGToWasm(cfg, options = {}) {
 
     const emitReloadCpu = () => {
       for (let r = 0; r < 8; r++) {
-        e.i32(CPU_STATE_ADDR + r * 4).load32(0).lset(L_REG_BASE + r);
+        e.gget(G_REG_BASE + r).lset(L_REG_BASE + r);
       }
-      e.i32(CPU_STATE_ADDR + CPU_OFF.EIP).load32(0).lset(L_EIP);
-      e.i32(CPU_STATE_ADDR + CPU_OFF.EFLAGS).load32(0).lset(L_EFLAGS);
+      e.gget(G_EIP).lset(L_EIP);
+      e.gget(G_EFLAGS).lset(L_EFLAGS);
     };
 
     const emitFlushCpu = () => {
+      for (let r = 0; r < 8; r++) {
+        e.lget(L_REG_BASE + r).gset(G_REG_BASE + r);
+      }
+      e.lget(L_EIP).gset(G_EIP);
+      e.lget(L_EFLAGS).gset(G_EFLAGS);
+    };
+
+    const emitFlushCpuToMem = () => {
       for (let r = 0; r < 8; r++) {
         e.i32(CPU_STATE_ADDR + r * 4).lget(L_REG_BASE + r).store32(0);
       }
       e.i32(CPU_STATE_ADDR + CPU_OFF.EIP).lget(L_EIP).store32(0);
       e.i32(CPU_STATE_ADDR + CPU_OFF.EFLAGS).lget(L_EFLAGS).store32(0);
+      e.i32(CPU_STATE_ADDR + CPU_OFF.BLOCKS_EXECUTED).gget(G_BLOCKS).store32(0);
+      e.i32(CPU_STATE_ADDR + CPU_OFF.INSTS_EXECUTED).gget(G_INSTS).store32(0);
     };
 
-    // Prologue: load CPU state from CPU_STATE_ADDR
+    const emitReloadCpuFromMem = () => {
+      for (let r = 0; r < 8; r++) {
+        e.i32(CPU_STATE_ADDR + r * 4).load32(0).lset(L_REG_BASE + r);
+      }
+      e.i32(CPU_STATE_ADDR + CPU_OFF.EIP).load32(0).lset(L_EIP);
+      e.i32(CPU_STATE_ADDR + CPU_OFF.EFLAGS).load32(0).lset(L_EFLAGS);
+      e.i32(CPU_STATE_ADDR + CPU_OFF.BLOCKS_EXECUTED).load32(0).gset(G_BLOCKS);
+      e.i32(CPU_STATE_ADDR + CPU_OFF.INSTS_EXECUTED).load32(0).gset(G_INSTS);
+    };
+
+    // Inline condition code test leaving 0 or 1 on the WASM stack
+    const emitInlineCheckCC = (cc) => {
+      switch (cc & 15) {
+        case 0: e.lget(L_EFLAGS).i32(11).op(OP.i32_shr_u).i32(1).op(OP.i32_and); break; // O
+        case 1: e.lget(L_EFLAGS).i32(0x800).op(OP.i32_and).op(OP.i32_eqz); break; // NO
+        case 2: e.lget(L_EFLAGS).i32(1).op(OP.i32_and); break; // B/C
+        case 3: e.lget(L_EFLAGS).i32(1).op(OP.i32_and).op(OP.i32_eqz); break; // AE/NC
+        case 4: e.lget(L_EFLAGS).i32(6).op(OP.i32_shr_u).i32(1).op(OP.i32_and); break; // E/Z
+        case 5: e.lget(L_EFLAGS).i32(0x40).op(OP.i32_and).op(OP.i32_eqz); break; // NE/NZ
+        case 6: // BE: CF | ZF
+          e.lget(L_EFLAGS).i32(1).op(OP.i32_and)
+            .lget(L_EFLAGS).i32(6).op(OP.i32_shr_u).i32(1).op(OP.i32_and)
+            .op(OP.i32_or);
+          break;
+        case 7: // A: !(CF | ZF)
+          e.lget(L_EFLAGS).i32(0x41).op(OP.i32_and).op(OP.i32_eqz);
+          break;
+        case 8: e.lget(L_EFLAGS).i32(7).op(OP.i32_shr_u).i32(1).op(OP.i32_and); break; // S
+        case 9: e.lget(L_EFLAGS).i32(0x80).op(OP.i32_and).op(OP.i32_eqz); break; // NS
+        case 10: e.lget(L_EFLAGS).i32(2).op(OP.i32_shr_u).i32(1).op(OP.i32_and); break; // P
+        case 11: e.lget(L_EFLAGS).i32(0x04).op(OP.i32_and).op(OP.i32_eqz); break; // NP
+        case 12: // L: SF ^ OF
+          e.lget(L_EFLAGS).i32(7).op(OP.i32_shr_u)
+            .lget(L_EFLAGS).i32(11).op(OP.i32_shr_u)
+            .op(OP.i32_xor).i32(1).op(OP.i32_and);
+          break;
+        case 13: // GE: !(SF ^ OF)
+          e.lget(L_EFLAGS).i32(7).op(OP.i32_shr_u)
+            .lget(L_EFLAGS).i32(11).op(OP.i32_shr_u)
+            .op(OP.i32_xor).i32(1).op(OP.i32_and).i32(1).op(OP.i32_xor);
+          break;
+        case 14: // LE: ZF | (SF ^ OF)
+          e.lget(L_EFLAGS).i32(6).op(OP.i32_shr_u)
+            .lget(L_EFLAGS).i32(7).op(OP.i32_shr_u)
+            .lget(L_EFLAGS).i32(11).op(OP.i32_shr_u)
+            .op(OP.i32_xor).op(OP.i32_or).i32(1).op(OP.i32_and);
+          break;
+        case 15: // G: !(ZF | (SF ^ OF))
+          e.lget(L_EFLAGS).i32(6).op(OP.i32_shr_u)
+            .lget(L_EFLAGS).i32(7).op(OP.i32_shr_u)
+            .lget(L_EFLAGS).i32(11).op(OP.i32_shr_u)
+            .op(OP.i32_xor).op(OP.i32_or).i32(1).op(OP.i32_and).i32(1).op(OP.i32_xor);
+          break;
+      }
+    };
+
+    // Prologue: load CPU state from WASM globals
     emitReloadCpu();
-    if (emitWat) watLines.push(`  ;; Prologue: load EAX..EDI, EIP, EFLAGS from ${hex32(CPU_STATE_ADDR)}`);
+    if (emitWat) watLines.push(`  ;; Prologue: load EAX..EDI, EIP, EFLAGS from globals`);
 
     // Helpers for codegen inside fn
     const emitGetReg32 = (r) => e.lget(L_REG_BASE + r);
@@ -542,21 +668,87 @@ export function compileCFGToWasm(cfg, options = {}) {
 
       if (emitWat) watLines.push(`  ;; --- block_${i} (${hex32(blk.startVa)}..${hex32(blk.endVa)}) ---`);
 
-      // Decrement budget & increment block counter
+      // Decrement budget & increment block/instruction counters in WASM globals
       e.lget(L_BUDGET).i32(1).op(OP.i32_sub).lset(L_BUDGET);
-      e.i32(CPU_STATE_ADDR + CPU_OFF.BLOCKS_EXECUTED)
-        .i32(CPU_STATE_ADDR + CPU_OFF.BLOCKS_EXECUTED).load32(0).i32(1).op(OP.i32_add)
-        .store32(0);
+      e.gget(G_BLOCKS).i32(1).op(OP.i32_add).gset(G_BLOCKS);
+      e.gget(G_INSTS).i32(blk.insns.length).op(OP.i32_add).gset(G_INSTS);
 
-      // Increment instruction counter for this block
-      e.i32(CPU_STATE_ADDR + CPU_OFF.INSTS_EXECUTED)
-        .i32(CPU_STATE_ADDR + CPU_OFF.INSTS_EXECUTED).load32(0).i32(blk.insns.length).op(OP.i32_add)
-        .store32(0);
+      const flagsLiveAfter = computeFlagsLiveAfter(blk);
+      let fusedJccPrev = null;
+      if (blk.termKind === 'jcc' && blk.insns.length >= 2) {
+        const jInsn = blk.insns[blk.insns.length - 1];
+        const pInsn = blk.insns[blk.insns.length - 2];
+        const flagsDeadAtEnd = !flagsLiveAfter[blk.insns.length - 1];
+        if (flagsDeadAtEnd && (pInsn.op === 'CMP' || pInsn.op === 'TEST')) {
+          const cc = jInsn.cc & 15;
+          if (pInsn.op === 'CMP' && (cc === 2 || cc === 3 || cc === 4 || cc === 5 || cc === 6 || cc === 7 || cc === 12 || cc === 13 || cc === 14 || cc === 15)) {
+            fusedJccPrev = pInsn;
+          } else if (pInsn.op === 'TEST' && (cc === 4 || cc === 5 || cc === 8 || cc === 9 || cc === 12 || cc === 13 || cc === 14 || cc === 15)) {
+            fusedJccPrev = pInsn;
+          }
+        }
+      }
+
+      const emitExitToBlock = (blkObj, exitDepth) => {
+        e.i32(blkObj.startVa).lset(L_EIP);
+        e.i32(blkObj.funcId).gset(G_NEXT_FN);
+        e.i32(blkObj.localIdx).gset(G_NEXT_BLK);
+        e.br(exitDepth);
+      };
+
+      const emitFusedCond = (pInsn, ccRaw) => {
+        const cc = ccRaw & 15;
+        const sz = pInsn.ops[0].size;
+        if (pInsn.op === 'CMP') {
+          const isSigned = cc >= 12;
+          if (isSigned) {
+            emitReadOp(pInsn.ops[0]);
+            if (sz < 32) e.i32(32 - sz).op(OP.i32_shl).i32(32 - sz).op(OP.i32_shr_s);
+            emitReadOp(pInsn.ops[1]);
+            if (sz < 32) e.i32(32 - sz).op(OP.i32_shl).i32(32 - sz).op(OP.i32_shr_s);
+            if (cc === 12) e.op(OP.i32_lt_s);
+            else if (cc === 13) e.op(OP.i32_ge_s);
+            else if (cc === 14) e.op(OP.i32_le_s);
+            else e.op(OP.i32_gt_s);
+          } else {
+            emitReadOp(pInsn.ops[0]);
+            maskVal(sz);
+            emitReadOp(pInsn.ops[1]);
+            maskVal(sz);
+            if (cc === 2) e.op(OP.i32_lt_u);
+            else if (cc === 3) e.op(OP.i32_ge_u);
+            else if (cc === 4) e.op(OP.i32_eq);
+            else if (cc === 5) e.op(OP.i32_ne);
+            else if (cc === 6) e.op(OP.i32_le_u);
+            else e.op(OP.i32_gt_u);
+          }
+        } else {
+          // TEST
+          emitReadOp(pInsn.ops[0]);
+          emitReadOp(pInsn.ops[1]);
+          e.op(OP.i32_and);
+          maskVal(sz);
+          if (cc === 4) e.op(OP.i32_eqz);
+          else if (cc === 5) e.i32(0).op(OP.i32_ne);
+          else if (cc === 8 || cc === 12) e.i32(sz - 1).op(OP.i32_shr_u).i32(1).op(OP.i32_and);
+          else if (cc === 9 || cc === 13) e.i32(sz - 1).op(OP.i32_shr_u).i32(1).op(OP.i32_and).op(OP.i32_eqz);
+          else if (cc === 14) {
+            if (sz < 32) e.i32(32 - sz).op(OP.i32_shl).i32(32 - sz).op(OP.i32_shr_s);
+            e.i32(0).op(OP.i32_le_s);
+          } else {
+            if (sz < 32) e.i32(32 - sz).op(OP.i32_shl).i32(32 - sz).op(OP.i32_shr_s);
+            e.i32(0).op(OP.i32_gt_s);
+          }
+        }
+      };
 
       let handledTerminator = false;
 
-      for (const insn of blk.insns) {
+      for (let ii = 0; ii < blk.insns.length; ii++) {
+        const insn = blk.insns[ii];
+        const flagLive = flagsLiveAfter[ii];
         if (emitWat) watLines.push(`  ;; ${hex32(insn.va)}: ${insn.text}`);
+        if (fusedJccPrev && ii === blk.insns.length - 2) continue;
         const op = insn.op;
         const ops = insn.ops;
 
@@ -621,31 +813,47 @@ export function compileCFGToWasm(cfg, options = {}) {
         } else if (op === 'INC' || op === 'DEC') {
           const size = ops[0].size;
           emitReadOp(ops[0]);
-          e.lset(L_TMP0); // old a
-          e.lget(L_TMP0).i32(1).op(op === 'INC' ? OP.i32_add : OP.i32_sub);
-          maskVal(size);
-          e.lset(L_TMP1); // res
-          // Preserve CF (bit 0) while computing rest via add/sub flags
-          e.lget(L_EFLAGS).i32(1).op(OP.i32_and).lset(L_TMP2);
-          e.lget(L_TMP0).i32(1).lget(L_TMP1).lget(L_EFLAGS);
-          if (op === 'INC') emitFlagsAdd(size);
-          else emitFlagsSub(size);
-          e.i32(~1).op(OP.i32_and).lget(L_TMP2).op(OP.i32_or).lset(L_EFLAGS);
-          emitWriteOpFromTmp(ops[0], L_TMP1);
+          if (!flagLive) {
+            e.i32(1).op(op === 'INC' ? OP.i32_add : OP.i32_sub);
+            maskVal(size);
+            e.lset(L_TMP1);
+            emitWriteOpFromTmp(ops[0], L_TMP1);
+          } else {
+            e.lset(L_TMP0); // old a
+            e.lget(L_TMP0).i32(1).op(op === 'INC' ? OP.i32_add : OP.i32_sub);
+            maskVal(size);
+            e.lset(L_TMP1); // res
+            // Preserve CF (bit 0) while computing rest via add/sub flags
+            e.lget(L_EFLAGS).i32(1).op(OP.i32_and).lset(L_TMP2);
+            e.lget(L_TMP0).i32(1).lget(L_TMP1).lget(L_EFLAGS);
+            if (op === 'INC') emitFlagsAdd(size);
+            else emitFlagsSub(size);
+            e.i32(~1).op(OP.i32_and).lget(L_TMP2).op(OP.i32_or).lset(L_EFLAGS);
+            emitWriteOpFromTmp(ops[0], L_TMP1);
+          }
         } else if (op === 'ADD' || op === 'SUB' || op === 'CMP') {
+          if (op === 'CMP' && !flagLive) continue;
           const size = ops[0].size;
           emitReadOp(ops[0]);
-          e.lset(L_TMP0); // a
-          emitReadOp(ops[1]);
-          e.lset(L_TMP1); // b
-          e.lget(L_TMP0).lget(L_TMP1).op(op === 'ADD' ? OP.i32_add : OP.i32_sub);
-          maskVal(size);
-          e.lset(L_TMP2); // res
-          e.lget(L_TMP0).lget(L_TMP1).lget(L_TMP2).lget(L_EFLAGS);
-          if (op === 'ADD') emitFlagsAdd(size);
-          else emitFlagsSub(size);
-          e.lset(L_EFLAGS);
-          if (op !== 'CMP') emitWriteOpFromTmp(ops[0], L_TMP2);
+          if (!flagLive) {
+            emitReadOp(ops[1]);
+            e.op(op === 'ADD' ? OP.i32_add : OP.i32_sub);
+            maskVal(size);
+            e.lset(L_TMP2);
+            emitWriteOpFromTmp(ops[0], L_TMP2);
+          } else {
+            e.lset(L_TMP0); // a
+            emitReadOp(ops[1]);
+            e.lset(L_TMP1); // b
+            e.lget(L_TMP0).lget(L_TMP1).op(op === 'ADD' ? OP.i32_add : OP.i32_sub);
+            maskVal(size);
+            e.lset(L_TMP2); // res
+            e.lget(L_TMP0).lget(L_TMP1).lget(L_TMP2).lget(L_EFLAGS);
+            if (op === 'ADD') emitFlagsAdd(size);
+            else emitFlagsSub(size);
+            e.lset(L_EFLAGS);
+            if (op !== 'CMP') emitWriteOpFromTmp(ops[0], L_TMP2);
+          }
         } else if (op === 'ADC' || op === 'SBB') {
           const size = ops[0].size;
           emitReadOp(ops[0]);
@@ -663,26 +871,29 @@ export function compileCFGToWasm(cfg, options = {}) {
           }
           maskVal(size);
           e.lset(L_TMP2);
-          e.lget(L_TMP0).lget(L_TMP1).lget(L_TMP2).lget(L_EFLAGS);
-          if (op === 'ADC') emitFlagsAdd(size);
-          else emitFlagsSub(size);
-          // Override CF using exact unsigned 64-bit check for 8, 16, and 32-bit operands
-          e.i32(~1).op(OP.i32_and);
-          if (op === 'ADC') {
-            e.lget(L_TMP0).op(OP.i64_extend_i32_u)
-              .lget(L_TMP1).op(OP.i64_extend_i32_u).op(OP.i64_add)
-              .lget(L_ADDR).op(OP.i64_extend_i32_u).op(OP.i64_add)
-              .i64(BigInt(size)).op(OP.i64_shr_u).op(OP.i32_wrap_i64).i32(1).op(OP.i32_and);
-          } else {
-            e.lget(L_TMP0).op(OP.i64_extend_i32_u)
-              .lget(L_TMP1).op(OP.i64_extend_i32_u)
-              .lget(L_ADDR).op(OP.i64_extend_i32_u).op(OP.i64_add)
-              .op(OP.i64_lt_u);
+          if (flagLive) {
+            e.lget(L_TMP0).lget(L_TMP1).lget(L_TMP2).lget(L_EFLAGS);
+            if (op === 'ADC') emitFlagsAdd(size);
+            else emitFlagsSub(size);
+            // Override CF using exact unsigned 64-bit check for 8, 16, and 32-bit operands
+            e.i32(~1).op(OP.i32_and);
+            if (op === 'ADC') {
+              e.lget(L_TMP0).op(OP.i64_extend_i32_u)
+                .lget(L_TMP1).op(OP.i64_extend_i32_u).op(OP.i64_add)
+                .lget(L_ADDR).op(OP.i64_extend_i32_u).op(OP.i64_add)
+                .i64(BigInt(size)).op(OP.i64_shr_u).op(OP.i32_wrap_i64).i32(1).op(OP.i32_and);
+            } else {
+              e.lget(L_TMP0).op(OP.i64_extend_i32_u)
+                .lget(L_TMP1).op(OP.i64_extend_i32_u)
+                .lget(L_ADDR).op(OP.i64_extend_i32_u).op(OP.i64_add)
+                .op(OP.i64_lt_u);
+            }
+            e.op(OP.i32_or);
+            e.lset(L_EFLAGS);
           }
-          e.op(OP.i32_or);
-          e.lset(L_EFLAGS);
           emitWriteOpFromTmp(ops[0], L_TMP2);
         } else if (op === 'AND' || op === 'OR' || op === 'XOR' || op === 'TEST') {
+          if (op === 'TEST' && !flagLive) continue;
           const size = ops[0].size;
           emitReadOp(ops[0]);
           emitReadOp(ops[1]);
@@ -690,11 +901,16 @@ export function compileCFGToWasm(cfg, options = {}) {
           else if (op === 'OR') e.op(OP.i32_or);
           else e.op(OP.i32_xor);
           maskVal(size);
-          e.ltee(L_TMP2);
-          e.lget(L_EFLAGS);
-          emitFlagsLogic(size);
-          e.lset(L_EFLAGS);
-          if (op !== 'TEST') emitWriteOpFromTmp(ops[0], L_TMP2);
+          if (!flagLive) {
+            e.lset(L_TMP2);
+            emitWriteOpFromTmp(ops[0], L_TMP2);
+          } else {
+            e.ltee(L_TMP2);
+            e.lget(L_EFLAGS);
+            emitFlagsLogic(size);
+            e.lset(L_EFLAGS);
+            if (op !== 'TEST') emitWriteOpFromTmp(ops[0], L_TMP2);
+          }
         } else if (op === 'NOT') {
           const size = ops[0].size;
           emitReadOp(ops[0]);
@@ -709,9 +925,11 @@ export function compileCFGToWasm(cfg, options = {}) {
           e.i32(0).lget(L_TMP1).op(OP.i32_sub);
           maskVal(size);
           e.lset(L_TMP2);
-          e.i32(0).lget(L_TMP1).lget(L_TMP2).lget(L_EFLAGS);
-          emitFlagsSub(size);
-          e.lset(L_EFLAGS);
+          if (flagLive) {
+            e.i32(0).lget(L_TMP1).lget(L_TMP2).lget(L_EFLAGS);
+            emitFlagsSub(size);
+            e.lset(L_EFLAGS);
+          }
           emitWriteOpFromTmp(ops[0], L_TMP2);
         } else if (op === 'SHL' || op === 'SAL' || op === 'SHR' || op === 'SAR' || op === 'ROL' || op === 'ROR') {
           const size = ops[0].size;
@@ -724,25 +942,37 @@ export function compileCFGToWasm(cfg, options = {}) {
           if (op === 'SHL' || op === 'SAL') {
             e.lget(L_TMP0).lget(L_TMP1).op(OP.i32_shl);
             maskVal(size);
-            e.ltee(L_TMP2).lget(L_EFLAGS);
-            emitFlagsLogic(size);
-            // Set CF to bit shifted out: (val >> (size - cnt)) & 1
-            e.lget(L_TMP0).i32(size).lget(L_TMP1).op(OP.i32_sub).op(OP.i32_shr_u).i32(1).op(OP.i32_and).op(OP.i32_or).lset(L_EFLAGS);
+            if (flagLive) {
+              e.ltee(L_TMP2).lget(L_EFLAGS);
+              emitFlagsLogic(size);
+              // Set CF to bit shifted out: (val >> (size - cnt)) & 1
+              e.lget(L_TMP0).i32(size).lget(L_TMP1).op(OP.i32_sub).op(OP.i32_shr_u).i32(1).op(OP.i32_and).op(OP.i32_or).lset(L_EFLAGS);
+            } else {
+              e.lset(L_TMP2);
+            }
           } else if (op === 'SHR') {
             e.lget(L_TMP0).lget(L_TMP1).op(OP.i32_shr_u);
             maskVal(size);
-            e.ltee(L_TMP2).lget(L_EFLAGS);
-            emitFlagsLogic(size);
-            e.lget(L_TMP0).lget(L_TMP1).i32(1).op(OP.i32_sub).op(OP.i32_shr_u).i32(1).op(OP.i32_and).op(OP.i32_or).lset(L_EFLAGS);
+            if (flagLive) {
+              e.ltee(L_TMP2).lget(L_EFLAGS);
+              emitFlagsLogic(size);
+              e.lget(L_TMP0).lget(L_TMP1).i32(1).op(OP.i32_sub).op(OP.i32_shr_u).i32(1).op(OP.i32_and).op(OP.i32_or).lset(L_EFLAGS);
+            } else {
+              e.lset(L_TMP2);
+            }
           } else if (op === 'SAR') {
             const shiftSign = 32 - size;
             e.lget(L_TMP0);
             if (shiftSign > 0) e.i32(shiftSign).op(OP.i32_shl).i32(shiftSign).op(OP.i32_shr_s);
             e.lget(L_TMP1).op(OP.i32_shr_s);
             maskVal(size);
-            e.ltee(L_TMP2).lget(L_EFLAGS);
-            emitFlagsLogic(size);
-            e.lget(L_TMP0).lget(L_TMP1).i32(1).op(OP.i32_sub).op(OP.i32_shr_u).i32(1).op(OP.i32_and).op(OP.i32_or).lset(L_EFLAGS);
+            if (flagLive) {
+              e.ltee(L_TMP2).lget(L_EFLAGS);
+              emitFlagsLogic(size);
+              e.lget(L_TMP0).lget(L_TMP1).i32(1).op(OP.i32_sub).op(OP.i32_shr_u).i32(1).op(OP.i32_and).op(OP.i32_or).lset(L_EFLAGS);
+            } else {
+              e.lset(L_TMP2);
+            }
           } else if (op === 'ROL') {
             if (size === 32) {
               e.lget(L_TMP0).lget(L_TMP1).op(OP.i32_rotl).lset(L_TMP2);
@@ -787,8 +1017,6 @@ export function compileCFGToWasm(cfg, options = {}) {
               } else {
                 e.lget(L_EAX).op(OP.i64_extend_i32_s).lget(L_TMP0).op(OP.i64_extend_i32_s).op(OP.i64_mul);
               }
-              // Store low 32 in EAX, high 32 in EDX (use TMP0/TMP1? wait: i64 on stack -> tee? No, recompute or use stack)
-              // Let's write to CPU_STATE_ADDR scratch or compute twice (fast & no i64 local needed)
               e.op(OP.i32_wrap_i64).lset(L_TMP1); // low
               if (op === 'MUL') {
                 e.lget(L_EAX).op(OP.i64_extend_i32_u).lget(L_TMP0).op(OP.i64_extend_i32_u).op(OP.i64_mul);
@@ -859,10 +1087,11 @@ export function compileCFGToWasm(cfg, options = {}) {
           e.br(baseExitDepth + e.innerDepth);
           e.end();
         } else if (op.startsWith('SET') && insn.cc !== null) {
-          e.i32(insn.cc).lget(L_EFLAGS).call(fnCheckCC).lset(L_TMP0);
+          emitInlineCheckCC(insn.cc);
+          e.lset(L_TMP0);
           emitWriteOpFromTmp(ops[0], L_TMP0);
         } else if (op.startsWith('CMOV') && insn.cc !== null) {
-          e.i32(insn.cc).lget(L_EFLAGS).call(fnCheckCC);
+          emitInlineCheckCC(insn.cc);
           e.if_();
           emitReadOp(ops[1]);
           e.lset(L_TMP0);
@@ -902,6 +1131,62 @@ export function compileCFGToWasm(cfg, options = {}) {
         } else if (op === 'STOSB' || op === 'STOSD' || op === 'MOVSB' || op === 'MOVSD') {
           const isStos = op.startsWith('STOS');
           const stepSize = op.endsWith('B') ? 1 : 4;
+          const shift = stepSize === 4 ? 2 : 0;
+
+          if (insn.rep) {
+            // Bulk-memory fast path for DF==0, non-zero ECX, safe in-bounds, and non-repeating overlap
+            e.lget(L_EFLAGS).i32(0x400).op(OP.i32_and).op(OP.i32_eqz)
+              .lget(L_ECX).i32(0).op(OP.i32_ne).op(OP.i32_and)
+              .lget(L_ECX).gget(G_MEM_BYTES);
+            if (shift > 0) e.i32(shift).op(OP.i32_shr_u);
+            e.op(OP.i32_le_u).op(OP.i32_and)
+              .if_();
+            if (shift > 0) e.lget(L_ECX).i32(shift).op(OP.i32_shl).lset(L_TMP1);
+            else e.lget(L_ECX).lset(L_TMP1); // byteLen
+            e.gget(G_MEM_BYTES).lget(L_TMP1).op(OP.i32_sub).lset(L_TMP2); // maxOff
+            if (isStos) {
+              e.lget(L_EDI).i32(0x100).op(OP.i32_ge_u)
+                .lget(L_EDI).lget(L_TMP2).op(OP.i32_le_u).op(OP.i32_and)
+                .if_();
+              if (stepSize === 1) {
+                e.lget(L_EDI).lget(L_EAX).lget(L_TMP1).memFill();
+              } else {
+                // Uniform-byte dword check: ((eax ^ (eax >>> 8)) & 0x00FFFFFF) == 0
+                e.lget(L_EAX).lget(L_EAX).i32(8).op(OP.i32_shr_u).op(OP.i32_xor)
+                  .i32(0x00FFFFFF).op(OP.i32_and).op(OP.i32_eqz)
+                  .if_();
+                e.lget(L_EDI).lget(L_EAX).lget(L_TMP1).memFill();
+                e.else_();
+                e.lget(L_EDI).lset(L_ADDR);
+                e.lget(L_ECX).lset(L_TMP0);
+                e.loop();
+                e.lget(L_ADDR).lget(L_EAX).store32(0);
+                e.lget(L_ADDR).i32(4).op(OP.i32_add).lset(L_ADDR);
+                e.lget(L_TMP0).i32(1).op(OP.i32_sub).ltee(L_TMP0).brIf(0);
+                e.end();
+                e.end();
+              }
+              e.lget(L_EDI).lget(L_TMP1).op(OP.i32_add).lset(L_EDI);
+              e.i32(0).lset(L_ECX);
+              e.end();
+            } else {
+              // REP MOVSB / MOVSD: guard against forward-overlapping pattern repeat (esi < edi < esi + byteLen)
+              e.lget(L_EDI).i32(0x100).op(OP.i32_ge_u)
+                .lget(L_EDI).lget(L_TMP2).op(OP.i32_le_u).op(OP.i32_and)
+                .lget(L_ESI).lget(L_TMP2).op(OP.i32_le_u).op(OP.i32_and)
+                .lget(L_EDI).lget(L_ESI).op(OP.i32_le_u)
+                .lget(L_EDI).lget(L_ESI).lget(L_TMP1).op(OP.i32_add).op(OP.i32_ge_u)
+                .op(OP.i32_or).op(OP.i32_and)
+                .if_();
+              e.lget(L_EDI).lget(L_ESI).lget(L_TMP1).memCopy();
+              e.lget(L_ESI).lget(L_TMP1).op(OP.i32_add).lset(L_ESI);
+              e.lget(L_EDI).lget(L_TMP1).op(OP.i32_add).lset(L_EDI);
+              e.i32(0).lset(L_ECX);
+              e.end();
+            }
+            e.end();
+          }
+
           // step = DF ? -stepSize : stepSize
           e.lget(L_EFLAGS).i32(0x400).op(OP.i32_and)
             .if_(VALTYPE.i32).i32(-stepSize).else_().i32(stepSize).end().lset(L_TMP0);
@@ -1001,6 +1286,8 @@ export function compileCFGToWasm(cfg, options = {}) {
               e.i32(targetBlk.startVa).lset(L_EIP);
               e.i32(targetBlk.localIdx).lset(L_BLK);
               e.br(baseDispatchDepth);
+            } else if (targetBlk) {
+              emitExitToBlock(targetBlk, baseExitDepth);
             } else {
               e.i32(blk.jumpTargetVa).lset(L_EIP);
               e.br(baseExitDepth);
@@ -1018,7 +1305,11 @@ export function compileCFGToWasm(cfg, options = {}) {
           const tInFn = targetBlk && targetBlk.funcId === fn.id;
           const fInFn = fallBlk && fallBlk.funcId === fn.id;
 
-          e.i32(insn.cc).lget(L_EFLAGS).call(fnCheckCC);
+          if (fusedJccPrev && ii === blk.insns.length - 1) {
+            emitFusedCond(fusedJccPrev, insn.cc);
+          } else {
+            emitInlineCheckCC(insn.cc);
+          }
           if (tInFn && fInFn) {
             // Both targets in-function: branchless select for both L_BLK and L_EIP!
             e.lset(L_TMP0);
@@ -1031,6 +1322,8 @@ export function compileCFGToWasm(cfg, options = {}) {
               e.i32(targetBlk.startVa).lset(L_EIP);
               e.i32(targetBlk.localIdx).lset(L_BLK);
               e.br(baseDispatchDepth + 1);
+            } else if (targetBlk) {
+              emitExitToBlock(targetBlk, baseExitDepth + 1);
             } else {
               e.i32(blk.jumpTargetVa).lset(L_EIP);
               e.br(baseExitDepth + 1);
@@ -1040,6 +1333,8 @@ export function compileCFGToWasm(cfg, options = {}) {
               e.i32(fallBlk.startVa).lset(L_EIP);
               e.i32(fallBlk.localIdx).lset(L_BLK);
               e.br(baseDispatchDepth + 1);
+            } else if (fallBlk) {
+              emitExitToBlock(fallBlk, baseExitDepth + 1);
             } else {
               e.i32(blk.fallthroughVa).lset(L_EIP);
               e.br(baseExitDepth + 1);
@@ -1065,6 +1360,8 @@ export function compileCFGToWasm(cfg, options = {}) {
               e.i32(targetBlk.startVa).lset(L_EIP);
               e.i32(targetBlk.localIdx).lset(L_BLK);
               e.br(baseDispatchDepth + 1);
+            } else if (targetBlk) {
+              emitExitToBlock(targetBlk, baseExitDepth + 1);
             } else {
               e.i32(blk.jumpTargetVa).lset(L_EIP);
               e.br(baseExitDepth + 1);
@@ -1074,6 +1371,8 @@ export function compileCFGToWasm(cfg, options = {}) {
               e.i32(fallBlk.startVa).lset(L_EIP);
               e.i32(fallBlk.localIdx).lset(L_BLK);
               e.br(baseDispatchDepth + 1);
+            } else if (fallBlk) {
+              emitExitToBlock(fallBlk, baseExitDepth + 1);
             } else {
               e.i32(blk.fallthroughVa).lset(L_EIP);
               e.br(baseExitDepth + 1);
@@ -1082,11 +1381,26 @@ export function compileCFGToWasm(cfg, options = {}) {
           }
           handledTerminator = true;
         } else if (op === 'CALL') {
+          const fallBlk = cfg.blockByVa.get(blk.fallthroughVa);
+          if (fallBlk) {
+            e.i32(fallBlk.startVa).gset(G_RET_VA);
+            e.i32(fallBlk.funcId).gset(G_RET_FN);
+            e.i32(fallBlk.localIdx).gset(G_RET_BLK);
+          }
           if (blk.termKind === 'call') {
             e.i32(blk.fallthroughVa);
             emitPush32FromStack();
-            e.i32(blk.jumpTargetVa).lset(L_EIP);
-            e.br(baseExitDepth);
+            const targetBlk = cfg.blockByVa.get(blk.jumpTargetVa);
+            if (targetBlk && targetBlk.funcId === fn.id) {
+              e.i32(targetBlk.startVa).lset(L_EIP);
+              e.i32(targetBlk.localIdx).lset(L_BLK);
+              e.br(baseDispatchDepth);
+            } else if (targetBlk) {
+              emitExitToBlock(targetBlk, baseExitDepth);
+            } else {
+              e.i32(blk.jumpTargetVa).lset(L_EIP);
+              e.br(baseExitDepth);
+            }
           } else {
             // Indirect CALL (IAT or COM vtable!)
             emitReadOp(ops[0]);
@@ -1103,6 +1417,15 @@ export function compileCFGToWasm(cfg, options = {}) {
           if (imm > 0) {
             e.lget(L_ESP).i32(imm).op(OP.i32_add).lset(L_ESP);
           }
+          // Predict 1-deep return target directly without binary search
+          e.lget(L_EIP).gget(G_RET_VA).op(OP.i32_eq)
+            .gget(G_RET_FN).i32(0).op(OP.i32_ge_s)
+            .op(OP.i32_and)
+            .if_();
+          e.gget(G_RET_FN).gset(G_NEXT_FN);
+          e.gget(G_RET_BLK).gset(G_NEXT_BLK);
+          e.i32(-1).gset(G_RET_FN);
+          e.end();
           e.br(baseExitDepth);
           handledTerminator = true;
         } else if (op === 'MOV_SREG') {
@@ -1114,21 +1437,23 @@ export function compileCFGToWasm(cfg, options = {}) {
         } else if (op === 'CMC') {
           e.lget(L_EFLAGS).i32(1).op(OP.i32_xor).lset(L_EFLAGS);
         } else if (op === 'X87') {
-          emitFlushCpu();
+          emitFlushCpuToMem();
           e.i32(insn.va).call(fnX87Exec).op(OP.drop);
-          emitReloadCpu();
+          emitReloadCpuFromMem();
         } else if (FALLBACK_OPS.has(op)) {
-          emitFlushCpu();
+          emitFlushCpuToMem();
           e.i32(insn.va).call(fnInterpOne).op(OP.drop);
-          emitReloadCpu();
+          emitReloadCpuFromMem();
+          e.op(OP.memory_size).u8(0x00).i32(16).op(OP.i32_shl).gset(G_MEM_BYTES);
           e.i32(CPU_STATE_ADDR + CPU_OFF.STATUS).load32(0).i32(CPU_STATUS.RUNNING).op(OP.i32_ne);
           e.if_();
           e.br(baseExitDepth + 1);
           e.end();
         } else if (op === 'LOOPNE' || op === 'LOOPE' || op === 'JECXZ' || blk.termKind === 'jcc_special') {
-          emitFlushCpu();
+          emitFlushCpuToMem();
           e.i32(insn.va).call(fnInterpOne).op(OP.drop);
-          emitReloadCpu();
+          emitReloadCpuFromMem();
+          e.op(OP.memory_size).u8(0x00).i32(16).op(OP.i32_shl).gset(G_MEM_BYTES);
           e.br(baseExitDepth);
           handledTerminator = true;
         } else if (op === 'INT3' || op === 'UNKNOWN') {
@@ -1149,6 +1474,8 @@ export function compileCFGToWasm(cfg, options = {}) {
             e.i32(fallBlk.startVa).lset(L_EIP);
             e.i32(fallBlk.localIdx).lset(L_BLK);
             e.br(baseDispatchDepth);
+          } else if (fallBlk) {
+            emitExitToBlock(fallBlk, baseExitDepth);
           } else {
             e.i32(blk.fallthroughVa).lset(L_EIP);
             e.br(baseExitDepth);
@@ -1164,7 +1491,7 @@ export function compileCFGToWasm(cfg, options = {}) {
     e.end(); // end $dispatch loop
     e.end(); // end $exit block
 
-    // Epilogue: flush CPU state back to CPU_STATE_ADDR and return $budget
+    // Epilogue: flush CPU state back to WASM globals and return $budget
     emitFlushCpu();
     e.lget(L_BUDGET);
 
@@ -1227,8 +1554,49 @@ export function compileCFGToWasm(cfg, options = {}) {
   // Exported $run_slice(max_blocks: i32) -> i32 (returns CPU STATUS)
   const fnRunSlice = (() => {
     const e = new FuncEmitter();
-    // Locals: 1=eip, 2=idx, 3=funcId, 4=localBlk, 5=remBudget, 6=status
+    const emitLoadGlobals = () => {
+      for (let r = 0; r < 8; r++) {
+        e.i32(CPU_STATE_ADDR + r * 4).load32(0).gset(G_REG_BASE + r);
+      }
+      e.i32(CPU_STATE_ADDR + CPU_OFF.EIP).load32(0).gset(G_EIP);
+      e.i32(CPU_STATE_ADDR + CPU_OFF.EFLAGS).load32(0).gset(G_EFLAGS);
+      e.i32(CPU_STATE_ADDR + CPU_OFF.BLOCKS_EXECUTED).load32(0).gset(G_BLOCKS);
+      e.i32(CPU_STATE_ADDR + CPU_OFF.INSTS_EXECUTED).load32(0).gset(G_INSTS);
+      e.op(OP.memory_size).u8(0x00).i32(16).op(OP.i32_shl).gset(G_MEM_BYTES);
+    };
+    const emitFlushGlobals = () => {
+      for (let r = 0; r < 8; r++) {
+        e.i32(CPU_STATE_ADDR + r * 4).gget(G_REG_BASE + r).store32(0);
+      }
+      e.i32(CPU_STATE_ADDR + CPU_OFF.EIP).gget(G_EIP).store32(0);
+      e.i32(CPU_STATE_ADDR + CPU_OFF.EFLAGS).gget(G_EFLAGS).store32(0);
+      e.i32(CPU_STATE_ADDR + CPU_OFF.BLOCKS_EXECUTED).gget(G_BLOCKS).store32(0);
+      e.i32(CPU_STATE_ADDR + CPU_OFF.INSTS_EXECUTED).gget(G_INSTS).store32(0);
+    };
+
+    // Locals: 1=eip, 2=idx, 3=funcId, 4=localBlk, 5=remBudget, 6=status,
+    //         7=fastOp, 8=esp, 9=p0, 10=p1, 11=p2, 12=v0, 13=v1, 14=v2
+    const emitFastRet = (stackPopBytes, brToStepDepth) => {
+      e.lget(8).call(fnSafeLoad32).gset(G_EIP);
+      e.lget(8).i32(stackPopBytes).op(OP.i32_add).gset(G_REG_BASE + 4);
+      // 1-deep return target prediction
+      e.gget(G_EIP).gget(G_RET_VA).op(OP.i32_eq)
+        .gget(G_RET_FN).i32(0).op(OP.i32_ge_s)
+        .op(OP.i32_and)
+        .if_();
+      e.gget(G_RET_FN).gset(G_NEXT_FN);
+      e.gget(G_RET_BLK).gset(G_NEXT_BLK);
+      e.i32(-1).gset(G_RET_FN);
+      e.end();
+      e.lget(5).i32(1).op(OP.i32_sub).lset(5);
+      e.br(brToStepDepth);
+    };
+
     e.lget(0).lset(5); // remBudget = max_blocks
+    emitLoadGlobals();
+    e.i32(-1).gset(G_NEXT_FN);
+    e.i32(-1).gset(G_RET_FN);
+
     e.block(VALTYPE.void); // $done
     e.loop(VALTYPE.void);  // $step
     // Check status == RUNNING (0)
@@ -1236,7 +1604,7 @@ export function compileCFGToWasm(cfg, options = {}) {
     e.i32(CPU_STATUS.RUNNING).op(OP.i32_ne).brIf(1);
     e.lget(5).i32(0).op(OP.i32_le_s).brIf(1);
 
-    e.i32(CPU_STATE_ADDR + CPU_OFF.EIP).load32(0).lset(1);
+    e.gget(G_EIP).lset(1);
 
     // Check CALLBACK_RET_VA
     e.lget(1).i32(CALLBACK_RET_VA).op(OP.i32_eq).if_();
@@ -1246,7 +1614,7 @@ export function compileCFGToWasm(cfg, options = {}) {
 
     // Check ENTRY_RET_VA
     e.lget(1).i32(ENTRY_RET_VA).op(OP.i32_eq).if_();
-    e.i32(CPU_STATE_ADDR + CPU_OFF.EXIT_CODE).i32(CPU_STATE_ADDR + CPU_OFF.EAX).load32(0).store32(0);
+    e.i32(CPU_STATE_ADDR + CPU_OFF.EXIT_CODE).gget(G_REG_BASE).store32(0);
     e.i32(CPU_STATE_ADDR + CPU_OFF.STATUS).i32(CPU_STATUS.HALTED).store32(0);
     e.br(2);
     e.end();
@@ -1256,29 +1624,144 @@ export function compileCFGToWasm(cfg, options = {}) {
       .lget(1).i32(THUNK_END).op(OP.i32_lt_u)
       .op(OP.i32_and)
       .if_();
+    // Depth inside this if: 0=if, 1=$step, 2=$done
+    e.lget(1).load32(0).ltee(7);
+    e.i32(0).op(OP.i32_ne).if_();
+    // Depth: 0=nzIf, 1=thunkIf, 2=$step, 3=$done
+    e.block(VALTYPE.void); // $jsThunk (depth 0 inside block => nzIf=1, thunkIf=2, $step=3, $done=4)
+    e.gget(G_REG_BASE + 4).lset(8); // esp
+
+    // fastOp == 1: STDCALL1_RET0 (Enter/Leave/Initialize/DeleteCriticalSection)
+    e.lget(7).i32(FAST_THUNK_OP.STDCALL1_RET0).op(OP.i32_eq).if_();
+    e.i32(0).gset(G_REG_BASE);
+    emitFastRet(8, 4); // depth: opIf=0, $jsThunk=1, nzIf=2, thunkIf=3, $step=4
+    e.end();
+
+    // fastOp == 2: GET_LAST_ERROR
+    e.lget(7).i32(FAST_THUNK_OP.GET_LAST_ERROR).op(OP.i32_eq).if_();
+    e.i32(FAST_THUNK_STATE_ADDR + FAST_THUNK_OFF.LAST_ERROR).load32(0).gset(G_REG_BASE);
+    emitFastRet(4, 4);
+    e.end();
+
+    // fastOp == 3: SET_LAST_ERROR
+    e.lget(7).i32(FAST_THUNK_OP.SET_LAST_ERROR).op(OP.i32_eq).if_();
+    e.i32(FAST_THUNK_STATE_ADDR + FAST_THUNK_OFF.LAST_ERROR)
+      .lget(8).i32(4).op(OP.i32_add).call(fnSafeLoad32)
+      .store32(0);
+    e.i32(0).gset(G_REG_BASE);
+    emitFastRet(8, 4);
+    e.end();
+
+    // fastOp == 4: TLS_GET_VALUE (slots < TLS_TABLE_SLOTS)
+    e.lget(7).i32(FAST_THUNK_OP.TLS_GET_VALUE).op(OP.i32_eq).if_();
+    e.lget(8).i32(4).op(OP.i32_add).call(fnSafeLoad32).ltee(9);
+    e.i32(TLS_TABLE_SLOTS).op(OP.i32_ge_u).brIf(1); // fallback to $jsThunk
+    e.i32(TLS_TABLE_ADDR).lget(9).i32(2).op(OP.i32_shl).op(OP.i32_add).load32(0).gset(G_REG_BASE);
+    emitFastRet(8, 4);
+    e.end();
+
+    // fastOp == 5: INTERSECT_RECT
+    e.lget(7).i32(FAST_THUNK_OP.INTERSECT_RECT).op(OP.i32_eq).if_();
+    e.lget(8).i32(4).op(OP.i32_add).call(fnSafeLoad32).lset(9);  // dst
+    e.lget(8).i32(8).op(OP.i32_add).call(fnSafeLoad32).lset(10); // a
+    e.lget(8).i32(12).op(OP.i32_add).call(fnSafeLoad32).lset(11); // b
+    // If any pointer is NULL, return 0
+    e.lget(9).op(OP.i32_eqz)
+      .lget(10).op(OP.i32_eqz).op(OP.i32_or)
+      .lget(11).op(OP.i32_eqz).op(OP.i32_or)
+      .if_();
+    e.i32(0).gset(G_REG_BASE);
+    emitFastRet(16, 5); // innerIf=0, opIf=1, $jsThunk=2, nzIf=3, thunkIf=4, $step=5
+    e.end();
+    // Bounds check all three 16-byte RECTs in [0x100, G_MEM_BYTES - 16]; fallback to $jsThunk if out of range
+    e.gget(G_MEM_BYTES).i32(0x110).op(OP.i32_sub).lset(12); // maxOff = memBytes - 0x110
+    e.lget(9).i32(0x100).op(OP.i32_sub).lget(12).op(OP.i32_gt_u)
+      .lget(10).i32(0x100).op(OP.i32_sub).lget(12).op(OP.i32_gt_u).op(OP.i32_or)
+      .lget(11).i32(0x100).op(OP.i32_sub).lget(12).op(OP.i32_gt_u).op(OP.i32_or)
+      .brIf(1); // fallback to $jsThunk
+    // l = max_s(a[0], b[0]) -> local 12
+    e.lget(10).load32(0).lset(12);
+    e.lget(11).load32(0).lset(13);
+    e.lget(12).lget(13).lget(12).lget(13).op(OP.i32_gt_s).op(OP.select).lset(12);
+    // t = max_s(a[4], b[4]) -> local 13
+    e.lget(10).load32(4).lset(13);
+    e.lget(11).load32(4).lset(14);
+    e.lget(13).lget(14).lget(13).lget(14).op(OP.i32_gt_s).op(OP.select).lset(13);
+    // r = min_s(a[8], b[8]) -> local 14
+    e.lget(10).load32(8).lset(14);
+    e.lget(11).load32(8).lset(7); // reuse local 7 (no longer needed)
+    e.lget(14).lget(7).lget(14).lget(7).op(OP.i32_lt_s).op(OP.select).lset(14);
+    // bt = min_s(a[12], b[12]) -> local 7
+    e.lget(10).load32(12).lset(10); // reuse local 10
+    e.lget(11).load32(12).lset(11); // reuse local 11
+    e.lget(10).lget(11).lget(10).lget(11).op(OP.i32_lt_s).op(OP.select).lset(7);
+    // If l >= r || t >= bt -> zero rect, EAX=0; else store (l,t,r,bt), EAX=1
+    e.lget(12).lget(14).op(OP.i32_ge_s)
+      .lget(13).lget(7).op(OP.i32_ge_s).op(OP.i32_or)
+      .if_();
+    e.lget(9).i32(0).store32(0);
+    e.lget(9).i32(0).store32(4);
+    e.lget(9).i32(0).store32(8);
+    e.lget(9).i32(0).store32(12);
+    e.i32(0).gset(G_REG_BASE);
+    e.else_();
+    e.lget(9).lget(12).store32(0);
+    e.lget(9).lget(13).store32(4);
+    e.lget(9).lget(14).store32(8);
+    e.lget(9).lget(7).store32(12);
+    e.i32(1).gset(G_REG_BASE);
+    e.end();
+    emitFastRet(16, 4);
+    e.end();
+
+    // fastOp == 6: GET_TIME_MS (cached TIME_MS for 32 polls, then JS refresh)
+    e.lget(7).i32(FAST_THUNK_OP.GET_TIME_MS).op(OP.i32_eq).if_();
+    e.i32(FAST_THUNK_STATE_ADDR + FAST_THUNK_OFF.TIME_POLLS).load32(0).ltee(12);
+    e.op(OP.i32_eqz).brIf(1); // fallback to $jsThunk to refresh TIME_MS
+    e.i32(FAST_THUNK_STATE_ADDR + FAST_THUNK_OFF.TIME_POLLS)
+      .lget(12).i32(1).op(OP.i32_sub)
+      .store32(0);
+    e.i32(FAST_THUNK_STATE_ADDR + FAST_THUNK_OFF.TIME_MS).load32(0).gset(G_REG_BASE);
+    emitFastRet(4, 4);
+    e.end();
+
+    e.end(); // end $jsThunk
+    e.end(); // end nzIf
+
+    emitFlushGlobals();
     e.lget(1).call(fnWin32Thunk).lset(6);
     e.i32(CPU_STATE_ADDR + CPU_OFF.STATUS).lget(6).store32(0);
+    emitLoadGlobals();
+    e.i32(-1).gset(G_NEXT_FN);
+    e.i32(-1).gset(G_RET_FN);
     e.lget(5).i32(1).op(OP.i32_sub).lset(5);
     e.br(1); // continue loop (which checks status == 0)
     e.end();
 
-    // Lookup guest block in sorted directory
+    // Direct intra-module dispatch hint or binary search over block directory
+    e.gget(G_NEXT_FN).i32(0).op(OP.i32_ge_s).if_();
+    e.gget(G_NEXT_FN).lset(3);
+    e.gget(G_NEXT_BLK).lset(4);
+    e.i32(-1).gset(G_NEXT_FN);
+    e.else_();
     e.lget(1).call(fnLookupBlock).ltee(2);
     e.i32(0).op(OP.i32_lt_s).if_();
     e.i32(CPU_STATE_ADDR + CPU_OFF.LAST_FAULT_VA).lget(1).store32(0);
     e.i32(CPU_STATE_ADDR + CPU_OFF.STATUS).i32(CPU_STATUS.UNMAPPED_EIP).store32(0);
-    e.br(2);
+    e.br(3); // inner if -> else -> $step -> $done
     e.end();
-
-    // Dispatch localBlk & funcId via call_indirect
     e.i32(blockDirAddr).lget(2).i32(12).op(OP.i32_mul).op(OP.i32_add).lset(2);
     e.lget(2).load32(4).lset(3); // funcId
     e.lget(2).load32(8).lset(4); // localBlk
+    e.end();
+
+    // Dispatch localBlk & funcId via call_indirect
     e.lget(4).lget(5).lget(3).callIndirect(typeBlockFn).lset(5);
     e.br(0);
     e.end().end();
+    emitFlushGlobals();
     e.i32(CPU_STATE_ADDR + CPU_OFF.STATUS).load32(0);
-    return mod.addFunction([VALTYPE.i32], [VALTYPE.i32], [[6, VALTYPE.i32]], e.w.toUint8Array());
+    return mod.addFunction([VALTYPE.i32], [VALTYPE.i32], [[14, VALTYPE.i32]], e.w.toUint8Array());
   })();
 
   mod.addExport('run_slice', 0x00, fnRunSlice);

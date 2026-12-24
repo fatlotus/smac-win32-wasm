@@ -63,6 +63,26 @@ export const CPU_STATUS = {
   CALLBACK_DONE: 5,
 };
 
+// Shared state and TLS mirror for zero-crossing in-WASM fast thunks
+export const FAST_THUNK_STATE_ADDR = 0x00000600;
+export const FAST_THUNK_OFF = {
+  LAST_ERROR: 0x00,
+  TIME_MS: 0x04,
+  TIME_POLLS: 0x08,
+};
+export const TLS_TABLE_ADDR = 0x00000640;
+export const TLS_TABLE_SLOTS = 128;
+
+export const FAST_THUNK_OP = {
+  JS: 0,
+  STDCALL1_RET0: 1,   // Enter/Leave/Initialize/DeleteCriticalSection
+  GET_LAST_ERROR: 2,  // GetLastError
+  SET_LAST_ERROR: 3,  // SetLastError
+  TLS_GET_VALUE: 4,   // TlsGetValue (idx < 128)
+  INTERSECT_RECT: 5,  // IntersectRect
+  GET_TIME_MS: 6,     // timeGetTime, GetTickCount (cached for 32 polls, then JS refresh)
+};
+
 // Synthetic Win32 TEB/TIB block (used for FS:[0], FS:[4], FS:[8], FS:[0x18])
 export const TEB_BASE = 0x00001000;
 

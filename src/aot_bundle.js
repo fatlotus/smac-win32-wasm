@@ -181,7 +181,7 @@ export async function buildPrecompiledBundles(peBytes, options = {}) {
 
   const maxRegionBlocks = options.maxRegionBlocks ?? 768;
   const maxRawShardBytes = options.maxRawShardBytes ?? 12 * 1024 * 1024;
-  const maxTotalRawBytes = options.maxTotalRawBytes ?? 84 * 1024 * 1024;
+  const maxTotalRawBytes = options.maxTotalRawBytes ?? 108 * 1024 * 1024;
   const hookVas = options.hookVas
     ? (options.hookVas instanceof Set ? options.hookVas : new Set([...options.hookVas].map((v) => v >>> 0)))
     : new Set();

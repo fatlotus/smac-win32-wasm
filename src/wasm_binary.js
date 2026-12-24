@@ -229,6 +229,7 @@ export class WasmModuleBuilder {
     this.imports = [];
     this.functions = []; // { typeIdx, locals: [[count, type], ...], body: ByteWriter }
     this.tables = [];    // { elemType, min, max }
+    this.globals = [];   // { valType, mutable, initI32 }
     this.exports = [];   // { name, kind, idx }
     this.elements = [];  // { tableIdx, offsetExpr, funcIndices }
     this.data = [];      // { memIdx, offset, bytes }
@@ -258,6 +259,12 @@ export class WasmModuleBuilder {
   addTable(min, max = null) {
     const idx = this.tables.length;
     this.tables.push({ elemType: VALTYPE.funcref, min, max });
+    return idx;
+  }
+
+  addGlobal(valType, mutable, initI32 = 0) {
+    const idx = this.globals.length;
+    this.globals.push({ valType, mutable: Boolean(mutable), initI32: initI32 | 0 });
     return idx;
   }
 
@@ -351,6 +358,18 @@ export class WasmModuleBuilder {
           } else {
             w.u8(0x00).uleb(t.min);
           }
+        }
+      });
+    }
+
+    // 6. Global Section
+    if (this.globals.length > 0) {
+      this.emitSection(out, SECTION.GLOBAL, (w) => {
+        w.uleb(this.globals.length);
+        for (const g of this.globals) {
+          w.u8(g.valType);
+          w.u8(g.mutable ? 1 : 0);
+          w.u8(OP.i32_const).sleb(g.initI32).u8(OP.end);
         }
       });
     }

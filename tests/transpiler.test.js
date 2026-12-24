@@ -8,6 +8,7 @@ import {
   CPU_OFF,
   CPU_STATE_ADDR,
   CPU_STATUS,
+  ENTRY_RET_VA,
   FPU_OFF,
   FPU_STATE_ADDR,
   buildPrecompiledBundles,
@@ -849,6 +850,378 @@ test('Native WASM REPNE SCASB and SHRD match x86 interpreter semantics bit-for-b
   // 16-bit SHRD AX, DX, imm8 (66 0F AC D0 04) + RET (C3)
   await runPair([0x66, 0x0F, 0xAC, 0xD0, 0x04, 0xC3], { eax: 0x1111BEEF, edx: 0x22225678, ecx: 0 });
 });
+
+test('WASM globals, dead-flag elimination, fused CMP/TEST+Jcc, 3-way branches, and inline SETcc/CMOVcc', async () => {
+  const code = 0x401000;
+  const runAsm = async (bytes, init = {}, maxBlocks = 64) => {
+    const fakePe = {
+      entryPointVa: code,
+      imageBase: 0x400000,
+      sizeOfImage: 0x2000,
+      sections: [{ name: '.text', va: code, virtualAddress: 0x1000, virtualSize: 0x400, rawSize: 0x400, isExecutable: true, isWritable: false }],
+      imports: [],
+      importsByIatVa: new Map(),
+      importsByThunkVa: new Map(),
+    };
+    const memory = new WebAssembly.Memory({ initial: 1024, maximum: 1024 });
+    const u8 = new Uint8Array(memory.buffer);
+    const dv = new DataView(memory.buffer);
+    u8.set(bytes, code);
+    if (init.mem) {
+      for (const [addr, data] of init.mem) u8.set(data, addr);
+    }
+    dv.setUint32(CPU_STATE_ADDR + CPU_OFF.EAX, init.eax ?? 0, true);
+    dv.setUint32(CPU_STATE_ADDR + CPU_OFF.ECX, init.ecx ?? 0, true);
+    dv.setUint32(CPU_STATE_ADDR + CPU_OFF.EDX, init.edx ?? 0, true);
+    dv.setUint32(CPU_STATE_ADDR + CPU_OFF.EBX, init.ebx ?? 0, true);
+    dv.setUint32(CPU_STATE_ADDR + CPU_OFF.ESI, init.esi ?? 0, true);
+    dv.setUint32(CPU_STATE_ADDR + CPU_OFF.EDI, init.edi ?? 0, true);
+    dv.setUint32(CPU_STATE_ADDR + CPU_OFF.EFLAGS, init.eflags ?? 0x202, true);
+    const esp = init.esp ?? 0x003F0000;
+    dv.setUint32(CPU_STATE_ADDR + CPU_OFF.ESP, esp, true);
+    dv.setUint32(esp, ENTRY_RET_VA, true);
+    dv.setUint32(CPU_STATE_ADDR + CPU_OFF.EIP, code, true);
+    dv.setUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, CPU_STATUS.RUNNING, true);
+
+    const cfg = recoverCFG(fakePe, u8, { entryRoots: [code], maxBlocks: 64, skipCallbackScan: true });
+    const compiled = compileCFGToWasm(cfg, { blockDirAddr: 0x1000, emitWat: false });
+    assert.ok(WebAssembly.validate(compiled.wasmBytes));
+    const mod = await WebAssembly.compile(compiled.wasmBytes);
+    const inst = await WebAssembly.instantiate(mod, {
+      env: {
+        memory,
+        win32_thunk: () => 0,
+        x87_exec: () => 0,
+        interp_one: () => { throw new Error('Unexpected interp_one fallback'); },
+      },
+    });
+    const status = inst.exports.run_slice(maxBlocks);
+    return {
+      status,
+      u8,
+      eax: dv.getUint32(CPU_STATE_ADDR + CPU_OFF.EAX, true),
+      ecx: dv.getUint32(CPU_STATE_ADDR + CPU_OFF.ECX, true),
+      edx: dv.getUint32(CPU_STATE_ADDR + CPU_OFF.EDX, true),
+      ebx: dv.getUint32(CPU_STATE_ADDR + CPU_OFF.EBX, true),
+      esi: dv.getUint32(CPU_STATE_ADDR + CPU_OFF.ESI, true),
+      edi: dv.getUint32(CPU_STATE_ADDR + CPU_OFF.EDI, true),
+      eflags: dv.getUint32(CPU_STATE_ADDR + CPU_OFF.EFLAGS, true),
+      blocks: dv.getUint32(CPU_STATE_ADDR + CPU_OFF.BLOCKS_EXECUTED, true),
+      insts: dv.getUint32(CPU_STATE_ADDR + CPU_OFF.INSTS_EXECUTED, true),
+    };
+  };
+
+  // 1) 3-way branch: CMP EAX, EBX; JL less (+6); JE equal (+6); MOV EAX, 3; RET; less: MOV EAX, 1; RET; equal: MOV EAX, 2; RET
+  const threeWay = [
+    0x39, 0xD8,             // cmp eax, ebx
+    0x7C, 0x08,             // jl +8 -> less
+    0x74, 0x0C,             // je +12 -> equal
+    0xB8, 0x03, 0x00, 0x00, 0x00, // mov eax, 3
+    0xC3,                   // ret
+    // less:
+    0xB8, 0x01, 0x00, 0x00, 0x00, // mov eax, 1
+    0xC3,                   // ret
+    // equal:
+    0xB8, 0x02, 0x00, 0x00, 0x00, // mov eax, 2
+    0xC3,                   // ret
+  ];
+  assert.equal((await runAsm(threeWay, { eax: -5, ebx: 2 })).eax, 1);
+  assert.equal((await runAsm(threeWay, { eax: 7, ebx: 7 })).eax, 2);
+  assert.equal((await runAsm(threeWay, { eax: 9, ebx: 2 })).eax, 3);
+
+  // 2) Fused signed 8-bit CMP AL, BL; JL taken (+6); MOV EAX, 0; RET; MOV EAX, 1; RET
+  const cmp8Signed = [
+    0x38, 0xD8, // cmp al, bl
+    0x7C, 0x06, // jl +6
+    0xB8, 0x00, 0x00, 0x00, 0x00,
+    0xC3,
+    0xB8, 0x01, 0x00, 0x00, 0x00,
+    0xC3,
+  ];
+  assert.equal((await runAsm(cmp8Signed, { eax: 0xFF, ebx: 0x01 })).eax, 1); // -1 < 1
+  assert.equal((await runAsm(cmp8Signed, { eax: 0x7F, ebx: 0x80 })).eax, 0); // 127 < -128 is false
+
+  // 3) Fused TEST AL, AL; JLE taken (+6); MOV EAX, 0; RET; MOV EAX, 1; RET
+  const test8Jle = [
+    0x84, 0xC0, // test al, al
+    0x7E, 0x06, // jle +6
+    0xB8, 0x00, 0x00, 0x00, 0x00,
+    0xC3,
+    0xB8, 0x01, 0x00, 0x00, 0x00,
+    0xC3,
+  ];
+  assert.equal((await runAsm(test8Jle, { eax: 0x00 })).eax, 1);
+  assert.equal((await runAsm(test8Jle, { eax: 0x80 })).eax, 1); // -128 <= 0
+  assert.equal((await runAsm(test8Jle, { eax: 0x05 })).eax, 0);
+
+  // 4) Inline SETcc for all 16 CCs (verify against classic EFLAGS combos)
+  for (let cc = 0; cc < 16; cc++) {
+    const prog = [0x0F, 0x90 | cc, 0xC0, 0xC3]; // set<cc> al; ret
+    for (const eflags of [0x202, 0x203, 0x242, 0x282, 0x286, 0xA02, 0xA42, 0xA82]) {
+      const r = await runAsm(prog, { eax: 0, eflags });
+      const cf = eflags & 1;
+      const pf = (eflags >> 2) & 1;
+      const zf = (eflags >> 6) & 1;
+      const sf = (eflags >> 7) & 1;
+      const of = (eflags >> 11) & 1;
+      const expected = [
+        of, of ^ 1, cf, cf ^ 1, zf, zf ^ 1, cf | zf, (cf | zf) ^ 1,
+        sf, sf ^ 1, pf, pf ^ 1, sf ^ of, (sf ^ of) ^ 1, zf | (sf ^ of), (zf | (sf ^ of)) ^ 1,
+      ][cc];
+      assert.equal(r.eax & 0xFF, expected, `SETcc ${cc} with eflags=0x${eflags.toString(16)}`);
+    }
+  }
+
+  // 5) Bulk-memory REP STOSB, REP STOSD (uniform + non-uniform), REP MOVSB (normal, forward overlap, DF=1)
+  const rStosB = await runAsm([0xF3, 0xAA, 0xC3], { eax: 0xAB, ecx: 10, edi: 0x401500 });
+  assert.equal(rStosB.ecx, 0);
+  assert.equal(rStosB.edi, 0x40150A);
+  assert.deepEqual([...rStosB.u8.subarray(0x401500, 0x40150A)], Array(10).fill(0xAB));
+
+  const rStosDUni = await runAsm([0xF3, 0xAB, 0xC3], { eax: 0x5A5A5A5A, ecx: 4, edi: 0x401500 });
+  assert.equal(rStosDUni.edi, 0x401510);
+  assert.deepEqual([...rStosDUni.u8.subarray(0x401500, 0x401510)], Array(16).fill(0x5A));
+
+  const rStosDPat = await runAsm([0xF3, 0xAB, 0xC3], { eax: 0x11223344, ecx: 3, edi: 0x401500 });
+  assert.equal(rStosDPat.edi, 0x40150C);
+  assert.deepEqual([...rStosDPat.u8.subarray(0x401500, 0x40150C)], [0x44,0x33,0x22,0x11, 0x44,0x33,0x22,0x11, 0x44,0x33,0x22,0x11]);
+
+  const srcBytes = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+  const rMovs = await runAsm([0xF3, 0xA4, 0xC3], { esi: 0x401500, edi: 0x401600, ecx: 8, mem: [[0x401500, srcBytes]] });
+  assert.equal(rMovs.ecx, 0);
+  assert.deepEqual([...rMovs.u8.subarray(0x401600, 0x401608)], [...srcBytes]);
+
+  // Forward overlap: esi=0x401500, edi=0x401502, ecx=6 -> must repeat 2-byte pattern [0xAA, 0xBB]!
+  const rOverlap = await runAsm([0xF3, 0xA4, 0xC3], { esi: 0x401500, edi: 0x401502, ecx: 6, mem: [[0x401500, new Uint8Array([0xAA, 0xBB])]] });
+  assert.deepEqual([...rOverlap.u8.subarray(0x401500, 0x401508)], [0xAA, 0xBB, 0xAA, 0xBB, 0xAA, 0xBB, 0xAA, 0xBB]);
+
+  // DF=1 backward REP MOVSB
+  const rBack = await runAsm([0xF3, 0xA4, 0xC3], { esi: 0x401503, edi: 0x401603, ecx: 4, eflags: 0x602, mem: [[0x401500, new Uint8Array([10, 20, 30, 40])]] });
+  assert.deepEqual([...rBack.u8.subarray(0x401600, 0x401604)], [10, 20, 30, 40]);
+
+  // 6) Direct intra-module CALL + RET updates G_BLOCKS/G_INSTS accurately
+  const callRet = [
+    0xE8, 0x01, 0x00, 0x00, 0x00, // call +1 -> callee
+    0xC3,                         // ret (exit)
+    // callee:
+    0xB8, 0x2A, 0x00, 0x00, 0x00, // mov eax, 42
+    0xC3,                         // ret
+  ];
+  const rCall = await runAsm(callRet);
+  assert.equal(rCall.status, CPU_STATUS.HALTED);
+  assert.equal(rCall.eax, 42);
+  assert.equal(rCall.blocks, 3);
+  assert.equal(rCall.insts, 4);
+});
+
+test('Win32Runtime coalesces WM_MOUSEMOVE, caches FindFirstFileA, and recycles freed large blocks', () => {
+  const memory = new WebAssembly.Memory({ initial: 1024, maximum: 1024 });
+  let listFilesCalls = 0;
+  const fakePe = {
+    imageBase: 0x400000,
+    entryPointVa: 0x401000,
+    sizeOfImage: 0x1000,
+    sections: [],
+    imports: [],
+    importsByIatVa: new Map(),
+    importsByThunkVa: new Map(),
+  };
+  const rt = new Win32Runtime({
+    memory,
+    pe: fakePe,
+    traceEnabled: false,
+    fsProvider: {
+      readFile: () => null,
+      listFiles: () => {
+        listFilesCalls++;
+        return [
+          { path: 'alpha.txt', name: 'alpha.txt', size: 123 },
+          { path: 'sub/beta.pcx', name: 'beta.pcx', size: 456 },
+        ];
+      },
+    },
+  });
+
+  // WM_MOUSEMOVE coalescing preserves clicks and flag changes
+  rt.pushMouseMove(10, 20, 0);
+  rt.pushMouseMove(30, 40, 0);
+  assert.equal(rt.msgQueue.length, 1);
+  assert.equal(rt.msgQueue[0].x, 30);
+  assert.equal(rt.msgQueue[0].y, 40);
+  rt.pushMouseMove(50, 60, 1); // different buttons -> do not coalesce
+  assert.equal(rt.msgQueue.length, 2);
+  rt.pushMouseButton(0, true, 50, 60);
+  rt.pushMouseMove(70, 80, 1); // separated by button down -> do not coalesce
+  assert.equal(rt.msgQueue.length, 4);
+
+  // Large block recycling
+  const p1 = rt.alloc(8192, 16);
+  rt.ddAllocations.set(p1, 8192);
+  rt._freeBlock(p1, 8192);
+  const p2 = rt.alloc(8192, 16);
+  assert.equal(p2, p1);
+
+  // FindFirstFileA caches fsProvider.listFiles() across calls
+  const handlers = rt._buildWin32Handlers();
+  const findFirst = handlers.get('kernel32.dll!findfirstfilea');
+  const patPtr = rt.allocCString('*.pcx');
+  const outPtr = rt.alloc(320, 4);
+  const esp = 0x3F0000;
+  rt.dv.setUint32(esp + 0, 0x401000, true);
+  rt.dv.setUint32(esp + 4, patPtr, true);
+  rt.dv.setUint32(esp + 8, outPtr, true);
+  rt.setReg(CPU_OFF.ESP, esp);
+  findFirst(rt);
+  assert.notEqual(rt.getReg(CPU_OFF.EAX), 0xFFFFFFFF);
+  assert.equal(rt.readCString(outPtr + 44, 64), 'beta.pcx');
+  // Second literal call reuses cached listFiles()
+  const patPtr2 = rt.allocCString('alpha.txt');
+  rt.dv.setUint32(esp + 4, patPtr2, true);
+  rt.setReg(CPU_OFF.ESP, esp);
+  findFirst(rt);
+  assert.notEqual(rt.getReg(CPU_OFF.EAX), 0xFFFFFFFF);
+  assert.equal(rt.readCString(outPtr + 44, 64), 'alpha.txt');
+  assert.equal(listFilesCalls, 1);
+});
+
+test('in-WASM fast thunks bypass JS dispatchThunk and preserve exact Win32 semantics', async () => {
+  const {
+    FAST_THUNK_OFF,
+    FAST_THUNK_STATE_ADDR,
+    THUNK_BASE,
+  } = await import('../src/memory_layout.js');
+
+  const memory = new WebAssembly.Memory({ initial: 1024, maximum: 4096 });
+  const mkImp = (idx, dll, name) => ({
+    dll,
+    canonicalDll: dll,
+    name,
+    canonicalName: name,
+    ordinal: null,
+    hint: 0,
+    isOrdinal: false,
+    iatRva: 0x2000 + idx * 4,
+    iatVa: 0x402000 + idx * 4,
+    thunkVa: THUNK_BASE + idx * 4,
+    supportStatus: 'implemented',
+    fullName: `${dll}!${name}`,
+  });
+
+  const imports = [
+    mkImp(0, 'KERNEL32.dll', 'EnterCriticalSection'),
+    mkImp(1, 'KERNEL32.dll', 'LeaveCriticalSection'),
+    mkImp(2, 'KERNEL32.dll', 'SetLastError'),
+    mkImp(3, 'KERNEL32.dll', 'GetLastError'),
+    mkImp(4, 'KERNEL32.dll', 'TlsGetValue'),
+    mkImp(5, 'USER32.dll', 'IntersectRect'),
+    mkImp(6, 'WINMM.dll', 'timeGetTime'),
+  ];
+  const fakePe = {
+    imageBase: 0x400000,
+    entryPointVa: 0x401000,
+    sizeOfImage: 0x4000,
+    sections: [],
+    imports,
+    importsByIatVa: new Map(imports.map((i) => [i.iatVa, i])),
+    importsByThunkVa: new Map(imports.map((i) => [i.thunkVa, i])),
+  };
+
+  const rt = new Win32Runtime({ memory, pe: fakePe, traceEnabled: false });
+  const handlers = rt._buildWin32Handlers();
+  let jsThunkCalls = 0;
+  const origDispatch = rt.dispatchThunk.bind(rt);
+  rt.dispatchThunk = (va) => {
+    jsThunkCalls++;
+    return origDispatch(va);
+  };
+
+  // Seed a TLS slot via TlsAlloc/TlsSetValue
+  const espBase = 0x3F0000;
+  rt.dv.setUint32(espBase + 0, ENTRY_RET_VA, true);
+  rt.setReg(CPU_OFF.ESP, espBase);
+  handlers.get('kernel32.dll!tlsalloc')(rt);
+  const slot = rt.getReg(CPU_OFF.EAX);
+  rt.dv.setUint32(espBase + 0, ENTRY_RET_VA, true);
+  rt.dv.setUint32(espBase + 4, slot, true);
+  rt.dv.setUint32(espBase + 8, 0xCAFEBABE, true);
+  rt.setReg(CPU_OFF.ESP, espBase);
+  handlers.get('kernel32.dll!tlssetvalue')(rt);
+
+  const entry = 0x401000;
+  fakePe.sections = [{ va: entry, virtualSize: 0x100, rawSize: 0x100, isExecutable: true, isWritable: false }];
+  rt.u8[entry] = 0xC3; // ret
+  const cfg = recoverCFG(fakePe, rt.u8, { entryRoots: [entry], maxBlocks: 8, skipCallbackScan: true });
+  const compiled = compileCFGToWasm(cfg, { blockDirAddr: 0x30000, emitWat: false });
+  const mod = await WebAssembly.compile(compiled.wasmBytes);
+  const inst = await WebAssembly.instantiate(mod, {
+    env: {
+      memory,
+      win32_thunk: (va) => rt.dispatchThunk(va),
+      x87_exec: () => 0,
+      interp_one: () => 0,
+    },
+  });
+  const runSlice = inst.exports.run_slice;
+  const callFast = (thunkIdx, args = []) => {
+    const sp = espBase;
+    rt.dv.setUint32(sp, ENTRY_RET_VA, true);
+    for (let i = 0; i < args.length; i++) rt.dv.setUint32(sp + 4 + i * 4, args[i] >>> 0, true);
+    rt.setReg(CPU_OFF.ESP, sp);
+    rt.setReg(CPU_OFF.EAX, 0x12345678);
+    rt.setReg(CPU_OFF.EIP, THUNK_BASE + thunkIdx * 4);
+    rt.dv.setUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, CPU_STATUS.RUNNING, true);
+    const st = runSlice(16);
+    assert.equal(st, CPU_STATUS.HALTED);
+    assert.equal(rt.getReg(CPU_OFF.ESP), (sp + 4 + args.length * 4) >>> 0);
+    return rt.getReg(CPU_OFF.EAX);
+  };
+
+  // EnterCriticalSection & LeaveCriticalSection
+  assert.equal(callFast(0, [0x410000]), 0);
+  assert.equal(callFast(1, [0x410000]), 0);
+
+  // SetLastError & GetLastError (linear-memory synced)
+  assert.equal(callFast(2, [0x1337]), 0);
+  assert.equal(rt.lastError, 0x1337);
+  assert.equal(callFast(3, []), 0x1337);
+
+  // TlsGetValue
+  assert.equal(callFast(4, [slot]), 0xCAFEBABE);
+
+  // IntersectRect (overlapping, non-overlapping, NULL)
+  const rectDst = rt.alloc(16, 4);
+  const rectA = rt.alloc(16, 4);
+  const rectB = rt.alloc(16, 4);
+  const writeRect = (p, [l, t, r, b]) => {
+    rt.dv.setInt32(p, l, true); rt.dv.setInt32(p + 4, t, true);
+    rt.dv.setInt32(p + 8, r, true); rt.dv.setInt32(p + 12, b, true);
+  };
+  const readRect = (p) => [
+    rt.dv.getInt32(p, true), rt.dv.getInt32(p + 4, true),
+    rt.dv.getInt32(p + 8, true), rt.dv.getInt32(p + 12, true),
+  ];
+  writeRect(rectA, [10, 20, 100, 80]);
+  writeRect(rectB, [50, 10, 150, 60]);
+  assert.equal(callFast(5, [rectDst, rectA, rectB]), 1);
+  assert.deepEqual(readRect(rectDst), [50, 20, 100, 60]);
+  writeRect(rectB, [200, 200, 250, 250]);
+  assert.equal(callFast(5, [rectDst, rectA, rectB]), 0);
+  assert.deepEqual(readRect(rectDst), [0, 0, 0, 0]);
+  assert.equal(callFast(5, [0, rectA, rectB]), 0);
+
+  // timeGetTime hits cache when TIME_POLLS > 0, zero JS calls so far
+  rt.syncFastTime();
+  const cachedMs = rt.u32[(FAST_THUNK_STATE_ADDR + FAST_THUNK_OFF.TIME_MS) >>> 2];
+  assert.equal(callFast(6, []), cachedMs);
+  assert.equal(jsThunkCalls, 0);
+
+  // When TIME_POLLS hits 0, falls back cleanly to JS dispatchThunk and refills cache
+  rt.u32[(FAST_THUNK_STATE_ADDR + FAST_THUNK_OFF.TIME_POLLS) >>> 2] = 0;
+  callFast(6, []);
+  assert.equal(jsThunkCalls, 1);
+  assert.equal(rt.u32[(FAST_THUNK_STATE_ADDR + FAST_THUNK_OFF.TIME_POLLS) >>> 2], 32);
+});
+
 
 
 

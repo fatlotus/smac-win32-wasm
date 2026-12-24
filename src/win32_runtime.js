@@ -4,7 +4,13 @@ import {
   CPU_OFF,
   CPU_STATE_ADDR,
   CPU_STATUS,
+  FAST_THUNK_OFF,
+  FAST_THUNK_OP,
+  FAST_THUNK_STATE_ADDR,
   HEAP_BASE,
+  MAX_WASM_PAGES,
+  TLS_TABLE_ADDR,
+  TLS_TABLE_SLOTS,
   WASM_PAGE_SIZE,
 } from './memory_layout.js';
 import { drawBitmapText, drawGdiText, findNearestPaletteIndex, getGdiTextMetrics, measureGdiText } from './gdi_font.js';
@@ -71,6 +77,7 @@ export class Win32Runtime {
     this.heapPtr = HEAP_BASE;
     this.nextHandle = 0x1000;
     this.lastError = 0;
+    this.u32[(FAST_THUNK_STATE_ADDR + FAST_THUNK_OFF.TIME_POLLS) >>> 2] = 0;
     this.startTimeMs = Date.now();
     this.frameCount = 0;
 
@@ -112,6 +119,9 @@ export class Win32Runtime {
     this.ddBackSurface = 0;
     this.ddPalettes = new Map();
     this.ddAllocations = new Map();
+    this._freeBlocks = new Map();
+    this._freeBlockCount = 0;
+    this._fsProviderFileList = null;
 
     // Window presentation surface (used by GDI BitBlt)
     this.hasDisplayMode = false;
@@ -179,17 +189,61 @@ export class Win32Runtime {
     return this._u32;
   }
 
+  get lastError() {
+    return this.u32[(FAST_THUNK_STATE_ADDR + FAST_THUNK_OFF.LAST_ERROR) >>> 2] >>> 0;
+  }
+
+  set lastError(val) {
+    this.u32[(FAST_THUNK_STATE_ADDR + FAST_THUNK_OFF.LAST_ERROR) >>> 2] = val >>> 0;
+  }
+
+  syncFastTime() {
+    const now = (Date.now() - this.startTimeMs) >>> 0;
+    const u32 = this.u32;
+    u32[(FAST_THUNK_STATE_ADDR + FAST_THUNK_OFF.TIME_MS) >>> 2] = now;
+    u32[(FAST_THUNK_STATE_ADDR + FAST_THUNK_OFF.TIME_POLLS) >>> 2] = 32;
+    return now;
+  }
+
   ensureCapacity(endAddr) {
     const currentBytes = this.memory.buffer.byteLength;
     if (endAddr <= currentBytes) return;
     const neededPages = Math.ceil((endAddr - currentBytes) / WASM_PAGE_SIZE);
-    this.memory.grow(neededPages);
+    const currentPages = currentBytes / WASM_PAGE_SIZE;
+    const targetGrow = Math.min(Math.max(neededPages, 128), Math.max(neededPages, MAX_WASM_PAGES - currentPages));
+    try {
+      this.memory.grow(targetGrow);
+    } catch {
+      this.memory.grow(neededPages);
+    }
     this._syncViews();
   }
 
+  _freeBlock(ptr, size) {
+    const sz = size | 0;
+    if (!ptr || sz < 4096 || this._freeBlockCount >= 64) return;
+    let bucket = this._freeBlocks.get(sz);
+    if (!bucket) {
+      bucket = [];
+      this._freeBlocks.set(sz, bucket);
+    }
+    bucket.push(ptr >>> 0);
+    this._freeBlockCount++;
+  }
+
   alloc(size, align = 16) {
-    const aligned = (this.heapPtr + align - 1) & ~(align - 1);
     const sz = Math.max(4, size | 0);
+    if (sz >= 4096 && align <= 16) {
+      const bucket = this._freeBlocks.get(sz);
+      if (bucket && bucket.length > 0) {
+        const ptr = bucket.pop();
+        this._freeBlockCount--;
+        if (bucket.length === 0) this._freeBlocks.delete(sz);
+        this.u8.fill(0, ptr, ptr + sz);
+        return ptr >>> 0;
+      }
+    }
+    const aligned = (this.heapPtr + align - 1) & ~(align - 1);
     const end = aligned + sz;
     this.ensureCapacity(end + 4096);
     this.heapPtr = end;
@@ -392,8 +446,17 @@ export class Win32Runtime {
   pushMouseMove(x, y, buttons = 0) {
     this.mouseX = x | 0;
     this.mouseY = y | 0;
-    const lParam = ((this.mouseY & 0xFFFF) << 16) | (this.mouseX & 0xFFFF);
-    this.pushMessage(WM.MOUSEMOVE, buttons, lParam);
+    const wp = buttons >>> 0;
+    const lParam = (((this.mouseY & 0xFFFF) << 16) | (this.mouseX & 0xFFFF)) >>> 0;
+    const tail = this.msgQueue.length > 0 ? this.msgQueue[this.msgQueue.length - 1] : null;
+    if (tail && tail.message === WM.MOUSEMOVE && tail.wParam === wp) {
+      tail.lParam = lParam;
+      tail.x = this.mouseX;
+      tail.y = this.mouseY;
+      tail.time = (Date.now() - this.startTimeMs) >>> 0;
+      return;
+    }
+    this.pushMessage(WM.MOUSEMOVE, wp, lParam);
   }
 
   pushMouseButton(button, down, x, y) {
@@ -1096,10 +1159,24 @@ export class Win32Runtime {
 
   _installImportThunks() {
     const handlers = this._buildWin32Handlers();
+    const fastOps = new Map([
+      ['kernel32.dll!entercriticalsection', FAST_THUNK_OP.STDCALL1_RET0],
+      ['kernel32.dll!leavecriticalsection', FAST_THUNK_OP.STDCALL1_RET0],
+      ['kernel32.dll!initializecriticalsection', FAST_THUNK_OP.STDCALL1_RET0],
+      ['kernel32.dll!deletecriticalsection', FAST_THUNK_OP.STDCALL1_RET0],
+      ['kernel32.dll!getlasterror', FAST_THUNK_OP.GET_LAST_ERROR],
+      ['kernel32.dll!setlasterror', FAST_THUNK_OP.SET_LAST_ERROR],
+      ['kernel32.dll!tlsgetvalue', FAST_THUNK_OP.TLS_GET_VALUE],
+      ['user32.dll!intersectrect', FAST_THUNK_OP.INTERSECT_RECT],
+      ['winmm.dll!timegettime', FAST_THUNK_OP.GET_TIME_MS],
+      ['kernel32.dll!gettickcount', FAST_THUNK_OP.GET_TIME_MS],
+    ]);
+    const u32 = this.u32;
     for (const imp of this.pe.imports) {
       const dllKey = imp.canonicalDll.toLowerCase();
       const fnKey = imp.canonicalName.toLowerCase();
-      const handler = handlers.get(`${dllKey}!${fnKey}`) || handlers.get(`${dllKey}!${imp.name.toLowerCase()}`);
+      const canonKey = `${dllKey}!${fnKey}`;
+      const handler = handlers.get(canonKey) || handlers.get(`${dllKey}!${imp.name.toLowerCase()}`);
       this.thunks.set(imp.thunkVa, {
         imp,
         dll: imp.dll,
@@ -1109,6 +1186,7 @@ export class Win32Runtime {
           return rt.returnStdcall(0, 0);
         }),
       });
+      u32[imp.thunkVa >>> 2] = this.traceEnabled ? FAST_THUNK_OP.JS : (fastOps.get(canonKey) || FAST_THUNK_OP.JS);
     }
   }
 
@@ -1191,7 +1269,7 @@ export class Win32Runtime {
       if (p) rt.dv.setUint32(p, 68, true);
       return rt.returnStdcall(1, 0);
     });
-    reg('KERNEL32.dll', 'GetTickCount', (rt) => rt.returnStdcall(0, (Date.now() - rt.startTimeMs) >>> 0));
+    reg('KERNEL32.dll', 'GetTickCount', (rt) => rt.returnStdcall(0, rt.syncFastTime()));
     reg('KERNEL32.dll', 'QueryPerformanceCounter', (rt) => {
       const p = rt.readArg(0);
       const us = BigInt(Math.floor((Date.now() - rt.startTimeMs) * 1000));
@@ -1232,7 +1310,15 @@ export class Win32Runtime {
       rt.ddAllocations.set(newPtr, newSize);
       return rt.returnStdcall(4, newPtr);
     });
-    reg('KERNEL32.dll', 'HeapFree', (rt) => rt.returnStdcall(3, 1));
+    reg('KERNEL32.dll', 'HeapFree', (rt) => {
+      const ptr = rt.readArg(2);
+      const sz = rt.ddAllocations.get(ptr);
+      if (sz !== undefined) {
+        rt.ddAllocations.delete(ptr);
+        if (sz >= 4096) rt._freeBlock(ptr, sz);
+      }
+      return rt.returnStdcall(3, 1);
+    });
     reg('KERNEL32.dll', 'HeapSize', (rt) => {
       const ptr = rt.readArg(2);
       return rt.returnStdcall(3, rt.ddAllocations.get(ptr) || 0);
@@ -1287,11 +1373,15 @@ export class Win32Runtime {
     reg('KERNEL32.dll', 'TlsAlloc', (rt) => {
       const idx = rt.nextTls++;
       rt.tlsSlots.set(idx, 0);
+      if (idx < TLS_TABLE_SLOTS) rt.u32[(TLS_TABLE_ADDR >>> 2) + idx] = 0;
       return rt.returnStdcall(0, idx);
     });
     reg('KERNEL32.dll', 'TlsGetValue', (rt) => rt.returnStdcall(1, rt.tlsSlots.get(rt.readArg(0)) || 0));
     reg('KERNEL32.dll', 'TlsSetValue', (rt) => {
-      rt.tlsSlots.set(rt.readArg(0), rt.readArg(1));
+      const idx = rt.readArg(0);
+      const val = rt.readArg(1);
+      rt.tlsSlots.set(idx, val);
+      if (idx < TLS_TABLE_SLOTS) rt.u32[(TLS_TABLE_ADDR >>> 2) + idx] = val >>> 0;
       return rt.returnStdcall(2, 1);
     });
     reg('KERNEL32.dll', 'InitializeCriticalSection', (rt) => rt.returnStdcall(1, 0));
@@ -1753,7 +1843,8 @@ export class Win32Runtime {
       const bpp = rt.dv.getUint16(pbmi + 14, true) || 8;
       const bytesPerPx = bpp === 32 ? 4 : bpp === 16 ? 2 : 1;
       const pitch = (w * bytesPerPx + 3) & ~3;
-      const bitsPtr = rt.alloc(pitch * h + 64, 16);
+      const allocSize = pitch * h + 64;
+      const bitsPtr = rt.alloc(allocSize, 16);
       // Re-fetch rt.dv / rt.u8 because rt.alloc() may grow WebAssembly.Memory and detach old views
       if (ppvBits) rt.dv.setUint32(ppvBits, bitsPtr, true);
 
@@ -1795,6 +1886,7 @@ export class Win32Runtime {
         bpp,
         pitch,
         bitsPtr,
+        allocSize,
         topDown: hRaw < 0,
         paletteRGBA: dibPalette,
       });
@@ -1832,7 +1924,14 @@ export class Win32Runtime {
       return rt.returnStdcall(2, 0);
     });
     reg('GDI32.dll', 'DeleteObject', (rt) => {
-      rt.gdiObjects.delete(rt.readArg(0));
+      const hObj = rt.readArg(0);
+      const obj = rt.gdiObjects.get(hObj);
+      if (obj) {
+        rt.gdiObjects.delete(hObj);
+        if (obj.kind === 'dib' && obj.bitsPtr && obj.allocSize >= 4096) {
+          rt._freeBlock(obj.bitsPtr, obj.allocSize);
+        }
+      }
       return rt.returnStdcall(1, 1);
     });
     reg('GDI32.dll', 'SetDIBColorTable', (rt) => {
@@ -2310,7 +2409,7 @@ export class Win32Runtime {
     });
 
     // === WINMM.dll ===
-    reg('WINMM.dll', 'timeGetTime', (rt) => rt.returnStdcall(0, (Date.now() - rt.startTimeMs) >>> 0));
+    reg('WINMM.dll', 'timeGetTime', (rt) => rt.returnStdcall(0, rt.syncFastTime()));
     reg('WINMM.dll', 'timeBeginPeriod', (rt) => rt.returnStdcall(1, 0));
     reg('WINMM.dll', 'timeEndPeriod', (rt) => rt.returnStdcall(1, 0));
     reg('WINMM.dll', 'timeSetEvent', (rt) => {
@@ -2892,9 +2991,14 @@ export class Win32Runtime {
       return rt.returnStdcall(6, n);
     });
 
-    const matchWildcard = (pattern, name) => {
+    const compileWildcard = (pattern) => {
+      if (!/[*?]/.test(pattern)) {
+        const lower = pattern.toLowerCase();
+        return (nameLower) => nameLower === lower;
+      }
       const esc = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
-      return new RegExp(`^${esc}$`, 'i').test(name);
+      const re = new RegExp(`^${esc}$`, 'i');
+      return (nameLower) => re.test(nameLower);
     };
     const writeFindData = (rt, ptr, item) => {
       rt.u8.fill(0, ptr, ptr + 320);
@@ -2909,25 +3013,40 @@ export class Win32Runtime {
       const cleaned = (rawPat || '').replace(/\\/g, '/').replace(/^[A-Za-z]:\/*/, '').replace(/^smac\//i, '').replace(/^\.\//, '');
       const basePat = cleaned.split('/').pop() || '*';
       const dirPat = cleaned.includes('/') ? cleaned.slice(0, cleaned.lastIndexOf('/')).toLowerCase() : '';
+      const matcher = compileWildcard(basePat);
       const seen = new Set();
       const matches = [];
       for (const f of rt.vfs.values()) {
         const fPath = (f.rel || f.name || '').replace(/\\/g, '/').toLowerCase();
-        const fDir = fPath.includes('/') ? fPath.slice(0, fPath.lastIndexOf('/')) : '';
-        const matchDir = !dirPat || fDir === dirPat;
-        if (matchDir && matchWildcard(basePat, f.name) && !seen.has(f.name.toLowerCase())) {
-          seen.add(f.name.toLowerCase());
+        const slash = fPath.lastIndexOf('/');
+        const fDir = slash >= 0 ? fPath.slice(0, slash) : '';
+        if (dirPat && fDir !== dirPat) continue;
+        const nameLower = f.name.toLowerCase();
+        if (matcher(nameLower) && !seen.has(nameLower)) {
+          seen.add(nameLower);
           matches.push({ name: f.name, size: f.bytes.length });
         }
       }
       if (rt.fsProvider && typeof rt.fsProvider.listFiles === 'function') {
-        for (const f of rt.fsProvider.listFiles()) {
-          const fPath = (f.path || f.name || '').replace(/\\/g, '/').toLowerCase();
-          const fDir = fPath.includes('/') ? fPath.slice(0, fPath.lastIndexOf('/')) : '';
-          const matchDir = !dirPat || fDir === dirPat;
-          if (matchDir && matchWildcard(basePat, f.name) && !seen.has(f.name.toLowerCase())) {
-            seen.add(f.name.toLowerCase());
-            matches.push({ name: f.name, size: f.size || 0 });
+        if (!rt._fsProviderFileList) {
+          rt._fsProviderFileList = rt.fsProvider.listFiles().map((f) => {
+            const fPath = (f.path || f.name || '').replace(/\\/g, '/').toLowerCase();
+            const slash = fPath.lastIndexOf('/');
+            return {
+              name: f.name,
+              nameLower: f.name.toLowerCase(),
+              dir: slash >= 0 ? fPath.slice(0, slash) : '',
+              size: f.size || 0,
+            };
+          });
+        }
+        const list = rt._fsProviderFileList;
+        for (let i = 0; i < list.length; i++) {
+          const f = list[i];
+          if (dirPat && f.dir !== dirPat) continue;
+          if (matcher(f.nameLower) && !seen.has(f.nameLower)) {
+            seen.add(f.nameLower);
+            matches.push({ name: f.name, size: f.size });
           }
         }
       }
