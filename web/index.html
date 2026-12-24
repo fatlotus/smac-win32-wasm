@@ -252,6 +252,7 @@
 
     let session = null;
     let running = false;
+    let gameActive = false;
     let movieActive = false;
     let movieFinishFn = null;
     let movieHintTimer = 0;
@@ -567,6 +568,7 @@
         presenter.present(session.getMemoryU8(), paletteDirty === Boolean(frame.paletteDirty) ? frame : { ...frame, paletteDirty });
       };
 
+      gameActive = true;
       showGame();
       running = true;
       scheduleTick();
@@ -648,6 +650,7 @@
         if (movieActive) return;
         if (st === CPU_STATUS.HALTED || st === CPU_STATUS.UNMAPPED_EIP || st === CPU_STATUS.UNIMPLEMENTED_OP) {
           running = false;
+          if (st === CPU_STATUS.HALTED) gameActive = false;
           return;
         }
         scheduleTick();
@@ -899,6 +902,8 @@
       session.runtime.pushKey(vk, true);
       if (vk === 0x0D || vk === 0x08 || vk === 0x09 || vk === 0x1B) {
         session.runtime.pushMessage(0x0102, vk, 1);
+      } else if (ev.ctrlKey && !ev.altKey && !ev.metaKey && vk >= 0x41 && vk <= 0x5A) {
+        session.runtime.pushMessage(0x0102, vk - 0x40, 1);
       } else if (ev.key.length === 1 && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
         session.runtime.pushMessage(0x0102, ev.key.charCodeAt(0), 1);
       }
@@ -913,6 +918,12 @@
     window.addEventListener('blur', () => {
       touchCtrl.cancel();
       if (session) session.runtime.keyState.fill(0);
+    });
+    window.addEventListener('beforeunload', (ev) => {
+      if (!gameActive) return;
+      ev.preventDefault();
+      ev.returnValue = '';
+      return '';
     });
 
     window.__smacPlayer = {

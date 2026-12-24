@@ -1829,6 +1829,16 @@ test('Win32Runtime MoveFileA rotates autosaves and syncs persistence callbacks',
   assert.deepEqual(writes, [{ rel: 'saves/auto/alpha centauri autosave 2.sav', len: 5 }]);
 });
 
+test('Player pages register beforeunload confirmation gated on active gameplay', () => {
+  for (const rel of ['web/index.html', 'web/smac_player.html']) {
+    const html = fs.readFileSync(path.join(rootDir, rel), 'utf8');
+    assert.match(html, /addEventListener\(['"]beforeunload['"]/, `${rel} should listen for beforeunload`);
+    assert.match(html, /if \(!gameActive\) return;/, `${rel} should gate beforeunload on gameActive`);
+    assert.match(html, /ev\.preventDefault\(\)/, `${rel} should call ev.preventDefault()`);
+    assert.match(html, /ev\.returnValue\s*=\s*['"]['"]/, `${rel} should set ev.returnValue = ''`);
+  }
+});
+
 test('x86 decoder, WASM codegen, and interpreter agree on BT/BTS/BTR/BTC memory bit indexing', async () => {
   // Verify decoding of 0F A3/AB/B3/BB r/m, r, 66 0F AB r/m16, r16, and 66 0F BA imm8 mask
   const sample = new Uint8Array([
