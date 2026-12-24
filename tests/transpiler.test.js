@@ -10,7 +10,10 @@ import {
   CPU_STATUS,
   FPU_OFF,
   FPU_STATE_ADDR,
+  buildPrecompiledBundles,
   compileCFGToWasm,
+  createLocalStorageSaveStore,
+  createPlayMovieHook,
   createSmacSession,
   decodeInstruction,
   drawBitmapText,
@@ -18,11 +21,24 @@ import {
   execX87,
   initFpu,
   parsePE32,
+  parsePrecompiledBundle,
   recoverCFG,
+  serializePrecompiledBundle,
   transpilePE,
   Win32Runtime,
   WM,
 } from '../src/index.js';
+import {
+  computeClientProof,
+  computeProofTable,
+  createChallengeTicket,
+  createSessionToken,
+  formatSessionCookie,
+  parseCookies,
+  verifyChallengeProof,
+  verifySessionToken,
+} from '../src/auth_protocol.js';
+import { packFiles, unpackFiles } from '../src/asset_pack.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
@@ -559,4 +575,201 @@ test('Win32Runtime ShowCursor tracks display counter so while(ShowCursor(FALSE) 
   assert.equal(iters, 1); // loop body runs once when first call returns 0; second call returns -1 and exits
   assert.equal(rt.cursorShowCount, -1);
 });
+
+test('SWPK precompiled WASM region bundle executes smac_chiron_ddraw.exe with zero JIT recompilation', async () => {
+  const peBytes = loadSample('smac_chiron_ddraw.exe');
+  const { shards, stats } = await buildPrecompiledBundles(peBytes, {
+    maxRegionBlocks: 192,
+    skipCallbackScan: false,
+    sweepPrologues: true,
+    validate: true,
+  });
+  assert.ok(shards.length >= 1, 'Expected at least 1 SWPK shard');
+  assert.ok(stats.regionCount >= 1, 'Expected compiled regions');
+  const parsed = parsePrecompiledBundle(shards[0]);
+  assert.equal(parsed.regions.length, stats.regionCount);
+  const reserialized = serializePrecompiledBundle(parsed.regions, {
+    dirCursorEnd: parsed.dirCursorEnd,
+    peSha256: parsed.peSha256,
+  });
+  assert.equal(reserialized.length, shards[0].length);
+
+  const session = await createSmacSession(peBytes, {
+    useJit: true,
+    precompiledBundles: shards,
+  });
+  const st = session.runFrame(500000);
+  assert.ok(st === CPU_STATUS.YIELD_FRAME || st === CPU_STATUS.RUNNING || st === CPU_STATUS.HALTED);
+  assert.ok(session.jitEngine.stats.precompiledHits > 0, 'Expected precompiled region hits');
+  assert.equal(session.jitEngine.stats.compiledRegions, 0, 'Expected zero runtime JIT compilations');
+  assert.ok(session.runtime.frameCount >= 1, 'Expected presented frame from precompiled bundle');
+});
+
+test('localStorage save store and Win32Runtime VFS round-trip saves/*.sav with truncation and DeleteFileA', () => {
+  const backing = new Map();
+  const mockStorage = {
+    getItem: (k) => (backing.has(k) ? backing.get(k) : null),
+    setItem: (k, v) => backing.set(k, String(v)),
+    removeItem: (k) => backing.delete(k),
+  };
+  const store = createLocalStorageSaveStore(mockStorage);
+  assert.equal(store.shouldPersistPath('saves/test.sav'), true);
+  assert.equal(store.shouldPersistPath('fade.tmp'), false);
+  assert.equal(store.shouldPersistPath('Alpha Centauri.ini'), true);
+
+  const fakePe = {
+    imageBase: 0x400000,
+    sizeOfImage: 0x10000,
+    imports: [
+      { dll: 'KERNEL32.dll', canonicalDll: 'KERNEL32.dll', name: 'CreateFileA', canonicalName: 'CreateFileA', thunkVa: 0x00010000 },
+      { dll: 'KERNEL32.dll', canonicalDll: 'KERNEL32.dll', name: 'WriteFile', canonicalName: 'WriteFile', thunkVa: 0x00010004 },
+      { dll: 'KERNEL32.dll', canonicalDll: 'KERNEL32.dll', name: 'CloseHandle', canonicalName: 'CloseHandle', thunkVa: 0x00010008 },
+      { dll: 'KERNEL32.dll', canonicalDll: 'KERNEL32.dll', name: 'FindFirstFileA', canonicalName: 'FindFirstFileA', thunkVa: 0x0001000C },
+      { dll: 'KERNEL32.dll', canonicalDll: 'KERNEL32.dll', name: 'ReadFile', canonicalName: 'ReadFile', thunkVa: 0x00010010 },
+      { dll: 'KERNEL32.dll', canonicalDll: 'KERNEL32.dll', name: 'DeleteFileA', canonicalName: 'DeleteFileA', thunkVa: 0x00010014 },
+    ],
+  };
+
+  const mem1 = new WebAssembly.Memory({ initial: 1024, maximum: 1024 });
+  const rt1 = new Win32Runtime({
+    memory: mem1,
+    pe: fakePe,
+    onVfsWrite: (rel, bytes) => store.saveFile(rel, bytes),
+    onVfsDelete: (rel) => store.deleteFile(rel),
+  });
+  const callStd = (rt, thunk, args) => {
+    const esp = 0x003F0000;
+    rt.dv.setUint32(esp, 0x00401000, true);
+    args.forEach((a, idx) => rt.dv.setUint32(esp + 4 + idx * 4, a >>> 0, true));
+    rt.setReg(CPU_OFF.ESP, esp);
+    rt.dispatchThunk(thunk);
+    return rt.getReg(CPU_OFF.EAX);
+  };
+
+  const pathPtr = rt1.allocCString('saves\\gaia.sav');
+  const dataPtr = rt1.alloc(16, 4);
+  const outPtr = rt1.alloc(4, 4);
+  const payload = new Uint8Array([0x53, 0x4D, 0x41, 0x43, 0xDE, 0xAD, 0xBE, 0xEF]);
+  rt1.u8.set(payload, dataPtr);
+
+  const h1 = callStd(rt1, 0x00010000, [pathPtr, 0x40000000, 0, 0, 2, 0x80, 0]);
+  assert.ok(h1 && h1 !== 0xFFFFFFFF);
+  assert.equal(callStd(rt1, 0x00010004, [h1, dataPtr, payload.length, outPtr, 0]), 1);
+  assert.equal(callStd(rt1, 0x00010008, [h1]), 1);
+
+  // Overwrite with shorter payload via CREATE_ALWAYS (2) to confirm truncation
+  const shortPayload = new Uint8Array([0x01, 0x02, 0x03, 0x04]);
+  rt1.u8.set(shortPayload, dataPtr);
+  const h2 = callStd(rt1, 0x00010000, [pathPtr, 0x40000000, 0, 0, 2, 0x80, 0]);
+  callStd(rt1, 0x00010004, [h2, dataPtr, shortPayload.length, outPtr, 0]);
+  callStd(rt1, 0x00010008, [h2]);
+  assert.equal(store.listSaves().length, 1);
+
+  // Reload into a brand-new runtime
+  const loaded = store.loadAll();
+  const mem2 = new WebAssembly.Memory({ initial: 1024, maximum: 1024 });
+  const rt2 = new Win32Runtime({
+    memory: mem2,
+    pe: fakePe,
+    onVfsWrite: (rel, bytes) => store.saveFile(rel, bytes),
+    onVfsDelete: (rel) => store.deleteFile(rel),
+  });
+  for (const [k, v] of Object.entries(loaded)) rt2.setVfsFile(k, v);
+
+  const patPtr = rt2.allocCString('saves\\*.sav');
+  const findBuf = rt2.alloc(320, 4);
+  const hFind = callStd(rt2, 0x0001000C, [patPtr, findBuf]);
+  assert.ok(hFind && hFind !== 0xFFFFFFFF, 'FindFirstFileA should find saves/gaia.sav');
+  assert.equal(rt2.readCString(findBuf + 44, 64), 'gaia.sav');
+  assert.equal(rt2.dv.getUint32(findBuf + 32, true), 4);
+
+  const p2 = rt2.allocCString('saves\\gaia.sav');
+  const hRead = callStd(rt2, 0x00010000, [p2, 0x80000000, 0, 0, 3, 0x80, 0]);
+  const rBuf = rt2.alloc(16, 4);
+  const rOut = rt2.alloc(4, 4);
+  callStd(rt2, 0x00010010, [hRead, rBuf, 16, rOut, 0]);
+  assert.deepEqual([...rt2.u8.subarray(rBuf, rBuf + 4)], [1, 2, 3, 4]);
+  callStd(rt2, 0x00010008, [hRead]);
+
+  // DeleteFileA removes from VFS and localStorage
+  assert.equal(callStd(rt2, 0x00010014, [p2]), 1);
+  assert.equal(store.listSaves().length, 0);
+});
+
+test('createPlayMovieHook intercepts cdecl movie call, yields frame, and returns cleanly', () => {
+  const memory = new WebAssembly.Memory({ initial: 1024, maximum: 1024 });
+  const rt = new Win32Runtime({ memory, pe: { imageBase: 0x400000, sizeOfImage: 0x10000, imports: [] } });
+  const played = [];
+  const hook = createPlayMovieHook((name, raw) => played.push({ name, raw }));
+
+  const strPtr = rt.allocCString('movies\\Opening.wve');
+  const esp = 0x003F0000;
+  const retVa = 0x0053F827;
+  rt.dv.setUint32(esp + 0, retVa, true);
+  rt.dv.setUint32(esp + 4, strPtr, true);
+  rt.setReg(CPU_OFF.ESP, esp);
+  rt.setReg(CPU_OFF.EIP, 0x00407080);
+
+  const st = hook(rt);
+  assert.equal(st, CPU_STATUS.YIELD_FRAME);
+  assert.equal(rt.getReg(CPU_OFF.EIP), retVa);
+  assert.equal(rt.getReg(CPU_OFF.ESP), esp + 4);
+  assert.equal(rt.getReg(CPU_OFF.EAX), 1);
+  assert.deepEqual(played, [{ name: 'opening', raw: 'movies\\Opening.wve' }]);
+});
+
+test('Kerberos-style ownership proof and SMPK pack enforce strict verification', async () => {
+  const fakeExe = loadSample('smac_chiron_ddraw.exe');
+  // Pad to >= 4096 bytes for chunk slicing
+  const exeBytes = new Uint8Array(Math.max(8192, fakeExe.length));
+  exeBytes.set(fakeExe);
+  const secret = 'test-secret-key-0123456789abcdef';
+  const wrongSecret = 'different-secret-0123456789abcdef';
+  const now = 1_700_000_000;
+
+  const table = await computeProofTable(exeBytes);
+  const challenge = await createChallengeTicket(table, secret, now);
+  const proof = await computeClientProof(exeBytes, challenge);
+
+  // Valid proof succeeds
+  const okRes = await verifyChallengeProof(proof, table, secret, now + 10);
+  assert.equal(okRes.ok, true);
+
+  // Flipped single byte fails
+  const flipped = exeBytes.slice();
+  flipped[challenge.chunks[0].offset + 7] ^= 0x01;
+  const badProof = await computeClientProof(flipped, challenge);
+  assert.equal((await verifyChallengeProof(badProof, table, secret, now + 10)).ok, false);
+
+  // Wrong authenticator fails
+  assert.equal((await verifyChallengeProof({ ...proof, authenticator: 'AAAA' }, table, secret, now + 10)).ok, false);
+  // Expired ticket fails
+  assert.equal((await verifyChallengeProof(proof, table, secret, now + 999)).ok, false);
+  // Wrong secret fails
+  assert.equal((await verifyChallengeProof(proof, table, wrongSecret, now + 10)).ok, false);
+
+  // Session cookie token round-trip & tamper rejection
+  const token = await createSessionToken(table, secret, now);
+  assert.equal((await verifySessionToken(token, secret, now + 60)).valid, true);
+  assert.equal((await verifySessionToken(token, wrongSecret, now + 60)).valid, false);
+  assert.equal((await verifySessionToken(token.slice(0, -2) + 'xx', secret, now + 60)).valid, false);
+  const cookieHeader = formatSessionCookie(token, { secure: true });
+  assert.match(cookieHeader, /^__Host-smac_session=/);
+  assert.match(cookieHeader, /HttpOnly/);
+  assert.match(cookieHeader, /Secure/);
+  assert.equal(parseCookies(cookieHeader.split(';')[0])['__Host-smac_session'], token);
+
+  // SMPK pack round-trip
+  const entries = [
+    { path: 'alpha.txt', bytes: new TextEncoder().encode('Biogen') },
+    { path: 'fonts/test.bin', bytes: new Uint8Array([0, 1, 2, 254, 255]) },
+  ];
+  const packed = packFiles(entries);
+  const unpacked = unpackFiles(packed);
+  assert.equal(unpacked.length, 2);
+  assert.equal(unpacked[0].path, 'alpha.txt');
+  assert.equal(new TextDecoder().decode(unpacked[0].bytes), 'Biogen');
+  assert.deepEqual([...unpacked[1].bytes], [0, 1, 2, 254, 255]);
+});
+
 

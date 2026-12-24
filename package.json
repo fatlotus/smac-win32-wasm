@@ -8,9 +8,11 @@
     "smac-transpile": "bin/smac-transpile.js"
   },
   "scripts": {
-    "test": "node --test tests/transpiler.test.js",
+    "test": "node --test tests/*.test.js",
     "build:samples": "node scripts/generate_samples.js",
-    "build:workbench": "node scripts/build_standalone_html.js"
+    "build:workbench": "node scripts/build_standalone_html.js",
+    "build:worker": "node scripts/build_worker_site.js",
+    "check:clean": "node scripts/check_clean_repo.js"
   },
   "license": "MIT"
 }
