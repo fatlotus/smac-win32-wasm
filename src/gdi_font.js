@@ -468,6 +468,9 @@ export function drawGdiText({
   const { boxW, boxH, alpha } = mask;
   const fg565 = ((fg.r >> 3) << 11) | ((fg.g >> 2) << 5) | (fg.b >> 3);
   const fg565Lo = fg565 & 0xFF, fg565Hi = (fg565 >> 8) & 0xFF;
+  const pxSize = Math.round(font?.pixelSize || 13);
+  const isBold = (font?.weight || 400) >= 600;
+  const alphaThresh = (pxSize <= 12 && !isBold) ? 124 : (isBold || pxSize >= 15) ? 144 : 132;
   const originX = drawX - padX;
   const originY = topY - padY;
 
@@ -483,9 +486,9 @@ export function drawGdiText({
       const px = originX + sx;
       if (px < clipL || px >= clipR) continue;
       if (bpp === 8) {
-        if (a >= 104) u8[rowOff + px] = fgIdx;
+        if (a >= alphaThresh) u8[rowOff + px] = fgIdx;
       } else if (bpp === 16) {
-        if (a >= 104) {
+        if (a >= alphaThresh) {
           u8[rowOff + px * 2] = fg565Lo;
           u8[rowOff + px * 2 + 1] = fg565Hi;
         }

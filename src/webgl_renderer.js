@@ -19,25 +19,49 @@ in vec2 v_uv;
 uniform sampler2D u_fb;
 uniform sampler2D u_pal;
 uniform int u_mode; // 0 = 8-bit palettized, 1 = 32-bit BGRA
+uniform int u_sharp; // 1 = sharp-bilinear in palette RGB space when upscaling
 uniform float u_scanlines;
 uniform vec2 u_res;
+uniform vec2 u_outRes;
 out vec4 fragColor;
 
-void main() {
-  vec4 color;
+vec3 samplePixel(vec2 texelCenter) {
+  vec2 uv = clamp(texelCenter, vec2(0.5), u_res - vec2(0.5)) / u_res;
   if (u_mode == 0) {
+    float idx = texture(u_fb, uv).r;
+    float palU = (idx * 255.0 + 0.5) / 256.0;
+    return texture(u_pal, vec2(palU, 0.5)).rgb;
+  }
+  vec4 bgra = texture(u_fb, uv);
+  return vec3(bgra.b, bgra.g, bgra.r);
+}
+
+void main() {
+  vec3 rgb;
+  if (u_sharp == 1 && (abs(u_outRes.x - u_res.x) > 0.5 || abs(u_outRes.y - u_res.y) > 0.5)) {
+    vec2 p = v_uv * u_res;
+    vec2 i = floor(p - 0.5) + 0.5;
+    vec2 f = p - i;
+    vec2 s = max(u_outRes / u_res, vec2(1.0));
+    vec2 w = clamp((f - 0.5) * s + 0.5, 0.0, 1.0);
+    vec3 c00 = samplePixel(i);
+    vec3 c10 = samplePixel(i + vec2(1.0, 0.0));
+    vec3 c01 = samplePixel(i + vec2(0.0, 1.0));
+    vec3 c11 = samplePixel(i + vec2(1.0, 1.0));
+    rgb = mix(mix(c00, c10, w.x), mix(c01, c11, w.x), w.y);
+  } else if (u_mode == 0) {
     float idx = texture(u_fb, v_uv).r;
     float palU = (idx * 255.0 + 0.5) / 256.0;
-    color = texture(u_pal, vec2(palU, 0.5));
+    rgb = texture(u_pal, vec2(palU, 0.5)).rgb;
   } else {
     vec4 bgra = texture(u_fb, v_uv);
-    color = vec4(bgra.b, bgra.g, bgra.r, 1.0);
+    rgb = vec3(bgra.b, bgra.g, bgra.r);
   }
   if (u_scanlines > 0.001) {
     float row = sin(v_uv.y * u_res.y * 3.14159265 * 2.0);
-    color.rgb *= 1.0 - u_scanlines * 0.14 * (0.5 - 0.5 * row);
+    rgb *= 1.0 - u_scanlines * 0.14 * (0.5 - 0.5 * row);
   }
-  fragColor = vec4(color.rgb, 1.0);
+  fragColor = vec4(rgb, 1.0);
 }`;
 
 const VS_WEBGL1 = `
@@ -54,24 +78,48 @@ varying vec2 v_uv;
 uniform sampler2D u_fb;
 uniform sampler2D u_pal;
 uniform int u_mode;
+uniform int u_sharp;
 uniform float u_scanlines;
 uniform vec2 u_res;
+uniform vec2 u_outRes;
+
+vec3 samplePixel(vec2 texelCenter) {
+  vec2 uv = clamp(texelCenter, vec2(0.5), u_res - vec2(0.5)) / u_res;
+  if (u_mode == 0) {
+    float idx = texture2D(u_fb, uv).r;
+    float palU = (idx * 255.0 + 0.5) / 256.0;
+    return texture2D(u_pal, vec2(palU, 0.5)).rgb;
+  }
+  vec4 bgra = texture2D(u_fb, uv);
+  return vec3(bgra.b, bgra.g, bgra.r);
+}
 
 void main() {
-  vec4 color;
-  if (u_mode == 0) {
+  vec3 rgb;
+  if (u_sharp == 1 && (abs(u_outRes.x - u_res.x) > 0.5 || abs(u_outRes.y - u_res.y) > 0.5)) {
+    vec2 p = v_uv * u_res;
+    vec2 i = floor(p - 0.5) + 0.5;
+    vec2 f = p - i;
+    vec2 s = max(u_outRes / u_res, vec2(1.0));
+    vec2 w = clamp((f - 0.5) * s + 0.5, 0.0, 1.0);
+    vec3 c00 = samplePixel(i);
+    vec3 c10 = samplePixel(i + vec2(1.0, 0.0));
+    vec3 c01 = samplePixel(i + vec2(0.0, 1.0));
+    vec3 c11 = samplePixel(i + vec2(1.0, 1.0));
+    rgb = mix(mix(c00, c10, w.x), mix(c01, c11, w.x), w.y);
+  } else if (u_mode == 0) {
     float idx = texture2D(u_fb, v_uv).r;
     float palU = (idx * 255.0 + 0.5) / 256.0;
-    color = texture2D(u_pal, vec2(palU, 0.5));
+    rgb = texture2D(u_pal, vec2(palU, 0.5)).rgb;
   } else {
     vec4 bgra = texture2D(u_fb, v_uv);
-    color = vec4(bgra.b, bgra.g, bgra.r, 1.0);
+    rgb = vec3(bgra.b, bgra.g, bgra.r);
   }
   if (u_scanlines > 0.001) {
     float row = sin(v_uv.y * u_res.y * 3.14159265 * 2.0);
-    color.rgb *= 1.0 - u_scanlines * 0.14 * (0.5 - 0.5 * row);
+    rgb *= 1.0 - u_scanlines * 0.14 * (0.5 - 0.5 * row);
   }
-  gl_FragColor = vec4(color.rgb, 1.0);
+  gl_FragColor = vec4(rgb, 1.0);
 }`;
 
 export class WebGLPresenter {
@@ -137,8 +185,10 @@ export class WebGLPresenter {
     this.uFb = gl.getUniformLocation(prog, 'u_fb');
     this.uPal = gl.getUniformLocation(prog, 'u_pal');
     this.uMode = gl.getUniformLocation(prog, 'u_mode');
+    this.uSharp = gl.getUniformLocation(prog, 'u_sharp');
     this.uScanlines = gl.getUniformLocation(prog, 'u_scanlines');
     this.uRes = gl.getUniformLocation(prog, 'u_res');
+    this.uOutRes = gl.getUniformLocation(prog, 'u_outRes');
 
     gl.useProgram(prog);
     gl.uniform1i(this.uFb, 0);
@@ -233,8 +283,10 @@ export class WebGLPresenter {
     gl.uniform1i(this.uFb, 0);
     gl.uniform1i(this.uPal, 1);
     gl.uniform1i(this.uMode, this.fbBpp === 32 ? 1 : 0);
+    gl.uniform1i(this.uSharp, this.nearest ? 1 : 0);
     gl.uniform1f(this.uScanlines, this.scanlines);
     gl.uniform2f(this.uRes, this.fbWidth, this.fbHeight);
+    gl.uniform2f(this.uOutRes, this.canvas.width, this.canvas.height);
 
     if (this.isWebGL2) {
       gl.bindVertexArray(this.vao);

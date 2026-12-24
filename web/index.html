@@ -13,6 +13,9 @@
       width: 100vw;
       height: 100vh;
       height: 100dvh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
       overflow: hidden;
       overscroll-behavior: none;
       background: #000;
@@ -23,12 +26,7 @@
       font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     }
     #glCanvas {
-      width: 100vw;
-      height: 100vh;
-      height: 100dvh;
       display: block;
-      object-fit: contain;
-      image-rendering: pixelated;
       outline: none;
       touch-action: none;
       -webkit-user-select: none;
@@ -262,6 +260,33 @@
     let lastFrameH = 768;
     let availableMovies = new Set();
     let touchCtrl = null;
+    const isCoarsePointer = typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
+
+    function syncCanvasSize(forceRedraw = false) {
+      const vw = Math.max(1, window.innerWidth || 1024);
+      const vh = Math.max(1, window.innerHeight || 768);
+      const aspect = lastFrameW / Math.max(1, lastFrameH);
+      let cssW = vw;
+      let cssH = vw / aspect;
+      if (cssH > vh) {
+        cssH = vh;
+        cssW = vh * aspect;
+      }
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const backW = Math.max(lastFrameW, Math.round(cssW * dpr));
+      const backH = Math.max(lastFrameH, Math.round(cssH * dpr));
+      canvas.style.width = `${cssW.toFixed(1)}px`;
+      canvas.style.height = `${cssH.toFixed(1)}px`;
+      if (canvas.width !== backW || canvas.height !== backH) {
+        canvas.width = backW;
+        canvas.height = backH;
+        if (forceRedraw && session && !movieActive) {
+          presenter.draw();
+        }
+      }
+    }
+    window.addEventListener('resize', () => syncCanvasSize(true));
+    syncCanvasSize(false);
 
     function setLoading(title, pct = 0, meta = '') {
       gateScreen.classList.add('hidden');
@@ -280,6 +305,7 @@
     function showGame() {
       gateScreen.classList.add('hidden');
       loadingScreen.classList.add('hidden');
+      syncCanvasSize(false);
       canvas.focus();
     }
 
@@ -451,13 +477,22 @@
 
       const savedVfs = saveStore.loadAll();
       const iniContent = `[Alpha Centauri]\nDirectDraw=1\nds3d=0\neax=0\nVideo Mode=1024\nDisableOpeningMovie=${availableMovies.has('opening') ? 0 : 1}\n`;
+      let activeIni = savedVfs['alpha centauri.ini'] || iniContent;
+      if (activeIni instanceof Uint8Array) {
+        activeIni = new TextDecoder().decode(activeIni);
+      }
+      if (typeof activeIni === 'string') {
+        if (!/Video Mode=/i.test(activeIni)) {
+          activeIni += `\nVideo Mode=1024\n`;
+        }
+        if (!/DisableOpeningMovie=/i.test(activeIni)) {
+          activeIni += `\nDisableOpeningMovie=${availableMovies.has('opening') ? 0 : 1}\n`;
+        }
+      }
       const vfsFiles = {
         ...savedVfs,
-        'Alpha Centauri.ini': savedVfs['alpha centauri.ini'] || iniContent,
+        'Alpha Centauri.ini': activeIni,
       };
-      if (typeof vfsFiles['Alpha Centauri.ini'] === 'string' && !/DisableOpeningMovie=/i.test(vfsFiles['Alpha Centauri.ini'])) {
-        vfsFiles['Alpha Centauri.ini'] += `\nDisableOpeningMovie=${availableMovies.has('opening') ? 0 : 1}\n`;
-      }
 
       const fsProvider = {
         readFile(winPath) {
@@ -482,6 +517,7 @@
       };
 
       let pendingFrame = null;
+      let pendingPaletteDirty = false;
       session = await createSmacSession(exeBytes, {
         useJit: true,
         traceEnabled: false,
@@ -496,17 +532,17 @@
           lastFrameW = frame.width;
           lastFrameH = frame.height;
           pendingFrame = frame;
+          if (frame.paletteDirty) pendingPaletteDirty = true;
         },
       });
       window.__flushPendingFrame = () => {
         if (!pendingFrame || !session) return;
         const frame = pendingFrame;
+        const paletteDirty = pendingPaletteDirty;
         pendingFrame = null;
-        if (canvas.width !== frame.width || canvas.height !== frame.height) {
-          canvas.width = frame.width;
-          canvas.height = frame.height;
-        }
-        presenter.present(session.getMemoryU8(), frame);
+        pendingPaletteDirty = false;
+        syncCanvasSize(false);
+        presenter.present(session.getMemoryU8(), paletteDirty === Boolean(frame.paletteDirty) ? frame : { ...frame, paletteDirty });
       };
 
       showGame();
@@ -519,8 +555,8 @@
       rafId = requestAnimationFrame(() => {
         if (!running || !session || movieActive) return;
         const isBooting = session.runtime.frameCount < 14;
-        const wallCapMs = isBooting ? 24 : 10;
-        const sliceBudget = 120000;
+        const wallCapMs = isBooting ? (isCoarsePointer ? 22 : 34) : (isCoarsePointer ? 10 : 14);
+        const sliceBudget = 200000;
         const deadline = performance.now() + wallCapMs;
         let st = CPU_STATUS.RUNNING;
         let iters = 0;
