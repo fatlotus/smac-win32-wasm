@@ -51,12 +51,14 @@ export function createDefaultPaletteRGBA() {
 }
 
 export class Win32Runtime {
-  constructor({ memory, pe, fsProvider = null, onPresent = null, onDebugPrint = null }) {
+  constructor({ memory, pe, fsProvider = null, onPresent = null, onDebugPrint = null, onVfsWrite = null, onVfsDelete = null }) {
     this.memory = memory;
     this.pe = pe;
     this.fsProvider = fsProvider;
     this.onPresent = onPresent;
     this.onDebugPrint = onDebugPrint;
+    this.onVfsWrite = onVfsWrite;
+    this.onVfsDelete = onVfsDelete;
     this.wasmExports = null;
     this.execEngine = null;
 
@@ -238,6 +240,16 @@ export class Win32Runtime {
 
   // --- VFS Helpers ---
 
+  normalizeVfsRel(pathStr) {
+    const cleaned = (pathStr || '')
+      .replace(/\\/g, '/')
+      .replace(/^[A-Za-z]:\/*/, '')
+      .replace(/^smac\//i, '')
+      .replace(/^\.\//, '')
+      .replace(/^\/+/, '');
+    return cleaned.split('/').filter((p) => p && p !== '.').join('/').toLowerCase();
+  }
+
   normalizeVfsName(pathStr) {
     const cleaned = (pathStr || '').replace(/\\/g, '/').replace(/^[A-Za-z]:/, '');
     const parts = cleaned.split('/').filter((p) => p && p !== '.');
@@ -246,7 +258,8 @@ export class Win32Runtime {
 
   setVfsFile(name, bytes) {
     const norm = this.normalizeVfsName(name);
-    this.vfs.set(norm, { name: name.split(/[\\/]/).pop() || name, bytes: new Uint8Array(bytes) });
+    const rel = this.normalizeVfsRel(name) || norm;
+    this.vfs.set(norm, { name: name.split(/[\\/]/).pop() || name, rel, bytes: new Uint8Array(bytes) });
   }
 
   setVfsText(name, text) {
@@ -260,7 +273,8 @@ export class Win32Runtime {
     if (this.fsProvider && typeof this.fsProvider.readFile === 'function') {
       const bytes = this.fsProvider.readFile(name);
       if (bytes) {
-        const entry = { name: (name || '').split(/[\\/]/).pop() || name, bytes: bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes) };
+        const rel = this.normalizeVfsRel(name) || norm;
+        const entry = { name: (name || '').split(/[\\/]/).pop() || name, rel, bytes: bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes) };
         this.vfs.set(norm, entry);
         return entry;
       }
@@ -1261,17 +1275,24 @@ export class Win32Runtime {
       const access = rt.readArg(1);
       const creation = rt.readArg(4);
       let file = rt.getVfsFile(path);
+      let dirty = false;
       if (!file) {
         if (creation === 2 || creation === 4 || (access & 0x40000000)) {
           rt.setVfsFile(path, new Uint8Array(0));
           file = rt.getVfsFile(path);
+          dirty = true;
         } else {
           rt.lastError = 2; // ERROR_FILE_NOT_FOUND
           return rt.returnStdcall(7, 0xFFFFFFFF);
         }
+      } else if (creation === 2 || creation === 5) {
+        // CREATE_ALWAYS (2) or TRUNCATE_EXISTING (5)
+        file.bytes = new Uint8Array(0);
+        file.rel = rt.normalizeVfsRel(path) || file.rel;
+        dirty = true;
       }
       const handle = (rt.nextHandle += 4);
-      rt.openFiles.set(handle, { key: rt.normalizeVfsName(path), pos: 0 });
+      rt.openFiles.set(handle, { key: rt.normalizeVfsName(path), pos: 0, dirty });
       return rt.returnStdcall(7, handle);
     });
     reg('KERNEL32.dll', 'ReadFile', (rt) => {
@@ -1313,6 +1334,7 @@ export class Win32Runtime {
       next.set(rt.u8.subarray(buf, buf + toWrite), f.pos);
       v.bytes = next;
       f.pos = endPos;
+      f.dirty = true;
       if (writtenOut) rt.dv.setUint32(writtenOut, toWrite, true);
       return rt.returnStdcall(5, 1);
     });
@@ -1340,7 +1362,14 @@ export class Win32Runtime {
     });
     reg('KERNEL32.dll', 'CloseHandle', (rt) => {
       const h = rt.readArg(0);
-      rt.openFiles.delete(h);
+      const f = rt.openFiles.get(h);
+      if (f) {
+        rt.openFiles.delete(h);
+        if (f.dirty && typeof rt.onVfsWrite === 'function') {
+          const v = rt.vfs.get(f.key);
+          if (v) rt.onVfsWrite(v.rel || f.key, v.bytes);
+        }
+      }
       return rt.returnStdcall(1, 1);
     });
     reg('KERNEL32.dll', 'GetPrivateProfileIntA', (rt) => {
@@ -2457,7 +2486,22 @@ export class Win32Runtime {
       return rt.returnStdcall(5, ptr);
     });
     reg('KERNEL32.dll', 'UnmapViewOfFile', (rt) => rt.returnStdcall(1, 1));
-    reg('KERNEL32.dll', 'SetEndOfFile', (rt) => rt.returnStdcall(1, 1));
+    reg('KERNEL32.dll', 'SetEndOfFile', (rt) => {
+      const f = rt.openFiles.get(rt.readArg(0));
+      if (!f) return rt.returnStdcall(1, 0);
+      const v = rt.vfs.get(f.key);
+      if (!v) return rt.returnStdcall(1, 0);
+      if (f.pos < v.bytes.length) {
+        v.bytes = v.bytes.slice(0, f.pos);
+        f.dirty = true;
+      } else if (f.pos > v.bytes.length) {
+        const next = new Uint8Array(f.pos);
+        next.set(v.bytes);
+        v.bytes = next;
+        f.dirty = true;
+      }
+      return rt.returnStdcall(1, 1);
+    });
     reg('KERNEL32.dll', 'FlushFileBuffers', (rt) => rt.returnStdcall(1, 1));
     reg('KERNEL32.dll', 'CreateEventA', (rt) => rt.returnStdcall(4, (rt.nextHandle += 4)));
     reg('KERNEL32.dll', 'SetEvent', (rt) => rt.returnStdcall(1, 1));
@@ -2468,7 +2512,20 @@ export class Win32Runtime {
     reg('KERNEL32.dll', 'ExitThread', (rt) => rt.returnStdcall(1, 0));
     reg('KERNEL32.dll', 'WinExec', (rt) => rt.returnStdcall(2, 33));
     reg('KERNEL32.dll', 'CreateDirectoryA', (rt) => rt.returnStdcall(2, 1));
-    reg('KERNEL32.dll', 'DeleteFileA', (rt) => rt.returnStdcall(1, 1));
+    reg('KERNEL32.dll', 'DeleteFileA', (rt) => {
+      const rawPath = rt.readCString(rt.readArg(0), 260);
+      const key = rt.normalizeVfsName(rawPath);
+      const existing = rt.vfs.get(key);
+      if (existing) {
+        rt.vfs.delete(key);
+        if (typeof rt.onVfsDelete === 'function') {
+          rt.onVfsDelete(existing.rel || rt.normalizeVfsRel(rawPath) || key);
+        }
+        return rt.returnStdcall(1, 1);
+      }
+      rt.lastError = 2; // ERROR_FILE_NOT_FOUND
+      return rt.returnStdcall(1, 0);
+    });
     reg('KERNEL32.dll', 'MoveFileA', (rt) => rt.returnStdcall(2, 1));
     reg('KERNEL32.dll', 'FatalAppExitA', (rt) => {
       rt.debugLogs.push(`[FatalAppExit] ${rt.readCString(rt.readArg(1), 512)}`);
@@ -2816,7 +2873,10 @@ export class Win32Runtime {
       const seen = new Set();
       const matches = [];
       for (const f of rt.vfs.values()) {
-        if (!dirPat && matchWildcard(basePat, f.name) && !seen.has(f.name.toLowerCase())) {
+        const fPath = (f.rel || f.name || '').replace(/\\/g, '/').toLowerCase();
+        const fDir = fPath.includes('/') ? fPath.slice(0, fPath.lastIndexOf('/')) : '';
+        const matchDir = !dirPat || fDir === dirPat;
+        if (matchDir && matchWildcard(basePat, f.name) && !seen.has(f.name.toLowerCase())) {
           seen.add(f.name.toLowerCase());
           matches.push({ name: f.name, size: f.bytes.length });
         }
