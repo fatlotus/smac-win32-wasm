@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-and-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Copyright & clean-repo guard
+        run: npm run check:clean
+      - name: Run unit & integration tests
+        run: npm test
+      - name: Build Cloudflare Worker static site
+        run: npm run build:worker
+      - name: Build clean-room standalone workbench
+        run: npm run build:workbench
+
+  deploy:
+    needs: test-and-verify
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build Cloudflare Worker static site
+        if: env.CLOUDFLARE_API_TOKEN != ''
+        run: npm run build:worker
+      - name: Deploy to Cloudflare Workers
+        if: env.CLOUDFLARE_API_TOKEN != ''
+        run: npx -y wrangler@latest deploy
+      - name: Skip deploy when Cloudflare secrets are not configured
+        if: env.CLOUDFLARE_API_TOKEN == ''
+        run: echo "CLOUDFLARE_API_TOKEN secret not configured; skipping automated Worker deploy."
