@@ -213,6 +213,7 @@ export async function createSmacSession(peBytes, options = {}) {
   };
 
   const runSlice = (maxBlocks = 2000000, deadlineMs = 0) => {
+    runtime.lastYieldReason = null;
     const u32 = runtime.u32;
     const iStatus = (CPU_STATE_ADDR + CPU_OFF.STATUS) >>> 2;
     if (u32[iStatus] === CPU_STATUS.YIELD_FRAME) {
@@ -241,6 +242,6 @@ export async function createSmacSession(peBytes, options = {}) {
     reset: initGuestState,
     getRegisters,
     getLatestFrame: () => latestFrame,
-    getMemoryU8: () => new Uint8Array(memory.buffer),
+    getMemoryU8: () => runtime.u8,
   };
 }

@@ -50,12 +50,16 @@ export const OP = {
 
   i32_load: 0x28,
   i64_load: 0x29,
+  f32_load: 0x2A,
+  f64_load: 0x2B,
   i32_load8_s: 0x2C,
   i32_load8_u: 0x2D,
   i32_load16_s: 0x2E,
   i32_load16_u: 0x2F,
   i32_store: 0x36,
   i64_store: 0x37,
+  f32_store: 0x38,
+  f64_store: 0x39,
   i32_store8: 0x3A,
   i32_store16: 0x3B,
 
@@ -64,6 +68,7 @@ export const OP = {
 
   i32_const: 0x41,
   i64_const: 0x42,
+  f64_const: 0x44,
 
   i32_eqz: 0x45,
   i32_eq: 0x46,
@@ -88,6 +93,13 @@ export const OP = {
   i64_le_u: 0x58,
   i64_ge_s: 0x59,
   i64_ge_u: 0x5A,
+
+  f64_eq: 0x61,
+  f64_ne: 0x62,
+  f64_lt: 0x63,
+  f64_gt: 0x64,
+  f64_le: 0x65,
+  f64_ge: 0x66,
 
   i32_clz: 0x67,
   i32_ctz: 0x68,
@@ -122,9 +134,24 @@ export const OP = {
   i64_shr_s: 0x87,
   i64_shr_u: 0x88,
 
+  f64_abs: 0x99,
+  f64_neg: 0x9A,
+  f64_ceil: 0x9B,
+  f64_floor: 0x9C,
+  f64_trunc: 0x9D,
+  f64_nearest: 0x9E,
+  f64_sqrt: 0x9F,
+  f64_add: 0xA0,
+  f64_sub: 0xA1,
+  f64_mul: 0xA2,
+  f64_div: 0xA3,
+
   i32_wrap_i64: 0xA7,
   i64_extend_i32_s: 0xAC,
   i64_extend_i32_u: 0xAD,
+  f32_demote_f64: 0xB6,
+  f64_convert_i32_s: 0xB7,
+  f64_promote_f32: 0xBB,
 };
 
 export class ByteWriter {
@@ -208,6 +235,19 @@ export class ByteWriter {
       }
       this.u8(byte);
     }
+    return this;
+  }
+
+  f64(val) {
+    this.ensure(8);
+    if (!this._f64Scratch) {
+      this._f64Buf = new ArrayBuffer(8);
+      this._f64Scratch = new DataView(this._f64Buf);
+      this._f64U8 = new Uint8Array(this._f64Buf);
+    }
+    this._f64Scratch.setFloat64(0, val, true);
+    this.buf.set(this._f64U8, this.len);
+    this.len += 8;
     return this;
   }
 

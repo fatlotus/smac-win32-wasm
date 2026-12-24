@@ -45,6 +45,13 @@ export class WasmJitEngine {
     this.blockToRegion = new Map();
     this.regions = [];
     this.precompiledRegions = [];
+    this.crossEdgeCounts = new Map();
+    this.regionHotTargets = new Map();
+    this.pendingSuperRegions = [];
+    this.superRegionsCompiled = 0;
+    this.maxSuperRegions = 24;
+    this._aotPrecompileCursor = 0;
+    this._aotPrecompileInFlight = 0;
     this.execSections = pe.sections
       .filter((s) => s.isExecutable && Math.max(s.virtualSize, s.rawSize) > 0)
       .map((s) => ({
@@ -62,6 +69,7 @@ export class WasmJitEngine {
 
     this.stats = {
       compiledRegions: 0,
+      superRegionsCompiled: 0,
       compiledBlocks: 0,
       compiledInsns: 0,
       wasmBytesTotal: 0,
@@ -172,6 +180,7 @@ export class WasmJitEngine {
         insnCount: r.insnCount >>> 0,
         wasmSizeBytes: r.wasmBytes.length,
         wasmBytes: r.wasmBytes,
+        module: null,
         blockStartVas: r.blockStartVas,
         instance: null,
         precompiled: true,
@@ -188,6 +197,103 @@ export class WasmJitEngine {
       this.stats.wasmBytesTotal += r.wasmBytes.length;
     }
     return parsed;
+  }
+
+  /**
+   * Asynchronously precompile a small batch of uncompiled AOT SWPK regions off the hot path.
+   * Returns true if more regions remain within `maxPrecompile`, false once done.
+   */
+  precompileNextAotBatch(batchSize = 6, maxPrecompile = 400) {
+    const limit = Math.min(this.precompiledRegions.length, maxPrecompile);
+    if (this._aotPrecompileCursor >= limit) return false;
+    if (typeof WebAssembly?.compile !== 'function') return false;
+    let started = 0;
+    while (this._aotPrecompileCursor < limit && started < batchSize) {
+      const region = this.precompiledRegions[this._aotPrecompileCursor++];
+      if (!region || region.module || region.instance || !region.wasmBytes) continue;
+      const bytes = region.wasmBytes;
+      this._aotPrecompileInFlight++;
+      started++;
+      WebAssembly.compile(bytes).then((mod) => {
+        if (!region.instance) {
+          region.module = mod;
+          region.wasmBytes = null;
+        }
+      }).catch(() => {
+        // Fallback to sync compile on demand
+      }).finally(() => {
+        this._aotPrecompileInFlight--;
+      });
+    }
+    return this._aotPrecompileCursor < limit;
+  }
+
+  compileSuperRegion(entryVas, maxBlocks = 1536) {
+    const roots = [];
+    const seen = new Set();
+    for (let i = 0; i < entryVas.length && roots.length < 16; i++) {
+      const va = entryVas[i] >>> 0;
+      if (seen.has(va) || this.hookVas.has(va) || !this.isExecutableVa(va) || this.isWritableExecVa(va)) continue;
+      seen.add(va);
+      roots.push(va);
+    }
+    if (!roots.length) return null;
+
+    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    this._syncViews();
+    const cfg = recoverCFG(this.pe, this._u8, {
+      entryRoots: roots,
+      maxBlocks,
+      skipCallbackScan: true,
+      excludeWritable: true,
+      hookVas: this.hookVas,
+    });
+    if (!cfg.blocks.length) return null;
+
+    const dirBytes = Math.max(12, cfg.blocks.length * 12);
+    const blockDirAddr = this._allocBlockDir(dirBytes);
+    const compiled = compileCFGToWasm(cfg, { blockDirAddr, emitWat: false });
+
+    let instance;
+    try {
+      const mod = new WebAssembly.Module(compiled.wasmBytes);
+      instance = new WebAssembly.Instance(mod, this.wasmImports);
+    } catch (err) {
+      this.stats.compileErrors++;
+      if (this.runtime.onDebugPrint) {
+        this.runtime.onDebugPrint(`[JIT] super-region compile failed @ 0x${roots[0].toString(16)}: ${err.message}`);
+      }
+      return null;
+    }
+
+    const region = {
+      id: this.regions.length,
+      entryVa: roots[0],
+      blockDirAddr,
+      blockCount: cfg.blocks.length,
+      insnCount: cfg.insnCount,
+      wasmSizeBytes: compiled.wasmBytes.length,
+      instance,
+      precompiled: false,
+      isSuper: true,
+    };
+    this.regions.push(region);
+    for (let i = 0; i < cfg.blocks.length; i++) {
+      const startVa = cfg.blocks[i].startVa >>> 0;
+      if (!this.hookVas.has(startVa)) {
+        this.blockToRegion.set(startVa, region);
+      }
+    }
+
+    const dt = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
+    this.superRegionsCompiled++;
+    this.stats.superRegionsCompiled++;
+    this.stats.compiledRegions++;
+    this.stats.compiledBlocks += cfg.blocks.length;
+    this.stats.compiledInsns += cfg.insnCount;
+    this.stats.wasmBytesTotal += compiled.wasmBytes.length;
+    this.stats.totalCompileMs += dt;
+    return region;
   }
 
   compileRegion(entryVa) {
@@ -268,10 +374,22 @@ export class WasmJitEngine {
     let dispatchCount = 0;
 
     while (status === CPU_STATUS.RUNNING && budget > 0) {
-      if (hasDeadline && (dispatchCount & 63) === 0 && dispatchCount > 0 && nowFn() >= deadlineMs) {
+      if (hasDeadline && (dispatchCount & 15) === 0 && dispatchCount > 0 && nowFn() >= deadlineMs) {
         break;
       }
       dispatchCount++;
+
+      // Drain queued hot-edge super-region compilation when we have headroom
+      if (
+        this.pendingSuperRegions.length > 0 &&
+        this.superRegionsCompiled < this.maxSuperRegions &&
+        (!hasDeadline || (deadlineMs - nowFn()) > 5)
+      ) {
+        const roots = this.pendingSuperRegions.shift();
+        this.compileSuperRegion(roots);
+        this._syncViews();
+        if (hasDeadline && nowFn() >= deadlineMs) break;
+      }
 
       const eip = this._u32[iEip];
 
@@ -343,10 +461,13 @@ export class WasmJitEngine {
           status = this._u32[iStatus];
           continue;
         }
+        if (hasDeadline && nowFn() >= deadlineMs) break;
       } else if (region.precompiled) {
         if (!region.instance) {
           try {
-            const mod = new WebAssembly.Module(region.wasmBytes);
+            const mod = region.module || new WebAssembly.Module(region.wasmBytes);
+            region.module = mod;
+            region.wasmBytes = null;
             region.instance = new WebAssembly.Instance(mod, this.wasmImports);
             this.stats.precompiledInstantiations++;
           } catch (err) {
@@ -364,6 +485,7 @@ export class WasmJitEngine {
               continue;
             }
           }
+          if (hasDeadline && nowFn() >= deadlineMs) break;
         }
         this.stats.precompiledHits++;
       }
@@ -382,6 +504,59 @@ export class WasmJitEngine {
         if (this.isExecutableVa(nextEip) || this.hooks.has(nextEip) || nextEip === CALLBACK_RET_VA || nextEip === ENTRY_RET_VA || (nextEip >= THUNK_BASE && nextEip < THUNK_END)) {
           status = CPU_STATUS.RUNNING;
           this._u32[iStatus] = CPU_STATUS.RUNNING;
+
+          // Hot cross-region edge tracking & super-region coalescing
+          if (this.superRegionsCompiled < this.maxSuperRegions) {
+            const nextRegion = this.blockToRegion.get(nextEip);
+            if (nextRegion && nextRegion !== region) {
+              const edgeKey = region.id * 0x100000 + nextRegion.id;
+              const cnt = (this.crossEdgeCounts.get(edgeKey) || 0) + 1;
+              this.crossEdgeCounts.set(edgeKey, cnt);
+              let hotSet = this.regionHotTargets.get(region.id);
+              if (!hotSet) {
+                hotSet = new Set();
+                this.regionHotTargets.set(region.id, hotSet);
+              }
+              if (hotSet.size < 8) hotSet.add(nextEip >>> 0);
+
+              if (cnt >= 256) {
+                const clusterIds = new Set([region.id, nextRegion.id]);
+                const rootList = [region.entryVa, nextRegion.entryVa, nextEip >>> 0];
+                for (const va of hotSet) rootList.push(va);
+                const nextHot = this.regionHotTargets.get(nextRegion.id);
+                if (nextHot) {
+                  for (const va of nextHot) rootList.push(va);
+                }
+                for (const [ek, ec] of this.crossEdgeCounts.entries()) {
+                  if (ec < 32) continue;
+                  const srcId = Math.floor(ek / 0x100000);
+                  const dstId = ek - srcId * 0x100000;
+                  if (clusterIds.has(srcId) || clusterIds.has(dstId)) {
+                    const rA = this.regions[srcId];
+                    const rB = this.regions[dstId];
+                    if (rA) { clusterIds.add(srcId); rootList.push(rA.entryVa); }
+                    if (rB) { clusterIds.add(dstId); rootList.push(rB.entryVa); }
+                  }
+                }
+                // Clear edges touching the coalesced cluster so it won't immediately re-trigger
+                for (const ek of [...this.crossEdgeCounts.keys()]) {
+                  const srcId = Math.floor(ek / 0x100000);
+                  const dstId = ek - srcId * 0x100000;
+                  if (clusterIds.has(srcId) || clusterIds.has(dstId)) {
+                    this.crossEdgeCounts.delete(ek);
+                  }
+                }
+                const uniqueRoots = [...new Set(rootList.map((v) => v >>> 0))].slice(0, 16);
+                if (!hasDeadline || (deadlineMs - nowFn()) > 5) {
+                  this.compileSuperRegion(uniqueRoots);
+                  this._syncViews();
+                  if (hasDeadline && nowFn() >= deadlineMs) break;
+                } else {
+                  this.pendingSuperRegions.push(uniqueRoots);
+                }
+              }
+            }
+          }
         } else {
           return CPU_STATUS.UNMAPPED_EIP;
         }
@@ -395,6 +570,11 @@ export class WasmJitEngine {
     this.dirCursor = BLOCK_DIR_ADDR;
     this.blockToRegion.clear();
     this.decodedCache.clear();
+    this.crossEdgeCounts.clear();
+    this.regionHotTargets.clear();
+    this.pendingSuperRegions = [];
+    this.superRegionsCompiled = 0;
+    this._aotPrecompileCursor = 0;
     this.regions = [];
     let precompiledWasmBytes = 0;
     for (const r of this.precompiledRegions) {
@@ -411,6 +591,7 @@ export class WasmJitEngine {
     }
     this.stats = {
       compiledRegions: 0,
+      superRegionsCompiled: 0,
       compiledBlocks: 0,
       compiledInsns: 0,
       wasmBytesTotal: precompiledWasmBytes,

@@ -793,6 +793,40 @@ export function recoverCFG(pe, mem, options = {}) {
   let insnTotal = 0;
   const maxDecodedInsns = maxBlocks * 24;
 
+  const memDv = new DataView(mem.buffer, mem.byteOffset, mem.byteLength);
+  const readOnlyRanges = pe.sections
+    .filter((s) => !s.isWritable && Math.max(s.virtualSize, s.rawSize) > 0)
+    .map((s) => ({
+      start: (pe.imageBase + s.virtualAddress) >>> 0,
+      end: (pe.imageBase + s.virtualAddress + Math.max(s.virtualSize, s.rawSize)) >>> 0,
+    }));
+  const isInReadOnly = (va) => {
+    const v = va >>> 0;
+    for (let i = 0; i < readOnlyRanges.length; i++) {
+      const r = readOnlyRanges[i];
+      if (v >= r.start && v < r.end) return true;
+    }
+    return false;
+  };
+  const readJumpTableTargets = (insn) => {
+    if (insn.terminator !== 'jmp_ind' || insn.ops.length !== 1) return null;
+    const op0 = insn.ops[0];
+    if (op0.kind !== 'mem' || op0.size !== 32 || op0.base !== -1 || op0.index < 0 || op0.scale !== 4 || op0.fs) {
+      return null;
+    }
+    const tableVa = op0.disp >>> 0;
+    if (!isInReadOnly(tableVa) || tableVa + 8 > mem.length) return null;
+    const targets = [];
+    for (let i = 0; i < 64; i++) {
+      const entryAddr = (tableVa + i * 4) >>> 0;
+      if (entryAddr + 4 > mem.length || !isInReadOnly(entryAddr)) break;
+      const t = memDv.getUint32(entryAddr, true);
+      if (t === 0 || !isInExec(t) || Math.abs(t - insn.va) > 0x10000) break;
+      targets.push(t >>> 0);
+    }
+    return targets.length >= 2 ? { tableVa, indexReg: op0.index, targets } : null;
+  };
+
   while (blockExploreQueue.length > 0 && leaders.size < maxBlocks && insnTotal < maxDecodedInsns) {
     const startVa = blockExploreQueue.shift();
     if (exploredStarts.has(startVa) || !isInExec(startVa)) continue;
@@ -845,7 +879,20 @@ export function recoverCFG(pe, mem, options = {}) {
         }
         break;
       }
-      if (insn.terminator === 'ret' || insn.terminator === 'jmp_ind' || insn.terminator === 'halt' || insn.terminator === 'unknown') {
+      if (insn.terminator === 'jmp_ind') {
+        const jt = readJumpTableTargets(insn);
+        if (jt) {
+          for (let i = 0; i < jt.targets.length; i++) {
+            const t = jt.targets[i];
+            if (leaders.size < maxBlocks) {
+              leaders.add(t);
+              if (!exploredStarts.has(t)) blockExploreQueue.push(t);
+            }
+          }
+        }
+        break;
+      }
+      if (insn.terminator === 'ret' || insn.terminator === 'halt' || insn.terminator === 'unknown') {
         break;
       }
       va = nextVa;
@@ -866,6 +913,7 @@ export function recoverCFG(pe, mem, options = {}) {
     let termKind = 'fallthrough';
     let fallthroughVa = null;
     let jumpTargetVa = null;
+    let jumpTable = null;
     let cc = null;
 
     while (isInExec(va) && insns.length < maxBlockInsns) {
@@ -900,7 +948,12 @@ export function recoverCFG(pe, mem, options = {}) {
         fallthroughVa = nextVa;
         break;
       }
-      if (insn.terminator === 'ret' || insn.terminator === 'jmp_ind' || insn.terminator === 'halt' || insn.terminator === 'unknown') {
+      if (insn.terminator === 'jmp_ind') {
+        termKind = 'jmp_ind';
+        jumpTable = readJumpTableTargets(insn);
+        break;
+      }
+      if (insn.terminator === 'ret' || insn.terminator === 'halt' || insn.terminator === 'unknown') {
         termKind = insn.terminator;
         break;
       }
@@ -922,6 +975,7 @@ export function recoverCFG(pe, mem, options = {}) {
       termKind,
       fallthroughVa,
       jumpTargetVa,
+      jumpTable,
       cc,
       funcId: -1,
       localIdx: -1,
@@ -950,12 +1004,19 @@ export function recoverCFG(pe, mem, options = {}) {
       if (b.funcId !== -1) continue;
       component.push(b);
 
-      // Intra-procedural successors: fallthrough, jcc target, jmp target (unless target is another known function entry!)
+      // Intra-procedural successors: fallthrough, jcc target, jmp target, switch jump-table cases
       const nextTargets = [];
       if (b.fallthroughVa !== null) nextTargets.push(b.fallthroughVa);
       if ((b.termKind === 'jcc' || b.termKind === 'loop' || b.termKind === 'jmp') && b.jumpTargetVa !== null) {
         if (!functionEntries.has(b.jumpTargetVa) || b.jumpTargetVa === entryVa) {
           nextTargets.push(b.jumpTargetVa);
+        }
+      } else if (b.termKind === 'jmp_ind' && b.jumpTable) {
+        for (let i = 0; i < b.jumpTable.targets.length; i++) {
+          const jtTarget = b.jumpTable.targets[i];
+          if (!functionEntries.has(jtTarget) || jtTarget === entryVa) {
+            nextTargets.push(jtTarget);
+          }
         }
       }
       for (const t of nextTargets) {

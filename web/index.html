@@ -262,6 +262,12 @@
     let touchCtrl = null;
     const isCoarsePointer = typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
 
+    let lastCssW = 0;
+    let lastCssH = 0;
+    let cachedCanvasRect = null;
+    function refreshCanvasRect() {
+      cachedCanvasRect = canvas.getBoundingClientRect();
+    }
     function syncCanvasSize(forceRedraw = false) {
       const vw = Math.max(1, window.innerWidth || 1024);
       const vh = Math.max(1, window.innerHeight || 768);
@@ -275,17 +281,32 @@
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const backW = Math.max(lastFrameW, Math.round(cssW * dpr));
       const backH = Math.max(lastFrameH, Math.round(cssH * dpr));
-      canvas.style.width = `${cssW.toFixed(1)}px`;
-      canvas.style.height = `${cssH.toFixed(1)}px`;
+      const roundW = Math.round(cssW * 10) / 10;
+      const roundH = Math.round(cssH * 10) / 10;
+      let layoutChanged = false;
+      if (roundW !== lastCssW || roundH !== lastCssH) {
+        lastCssW = roundW;
+        lastCssH = roundH;
+        canvas.style.width = `${roundW.toFixed(1)}px`;
+        canvas.style.height = `${roundH.toFixed(1)}px`;
+        layoutChanged = true;
+      }
       if (canvas.width !== backW || canvas.height !== backH) {
         canvas.width = backW;
         canvas.height = backH;
+        layoutChanged = true;
         if (forceRedraw && session && !movieActive) {
           presenter.draw();
         }
       }
+      if (layoutChanged || !cachedCanvasRect) {
+        refreshCanvasRect();
+      }
     }
-    window.addEventListener('resize', () => syncCanvasSize(true));
+    window.addEventListener('resize', () => {
+      syncCanvasSize(true);
+      refreshCanvasRect();
+    });
     syncCanvasSize(false);
 
     function setLoading(title, pct = 0, meta = '') {
@@ -306,6 +327,7 @@
       gateScreen.classList.add('hidden');
       loadingScreen.classList.add('hidden');
       syncCanvasSize(false);
+      refreshCanvasRect();
       canvas.focus();
     }
 
@@ -550,12 +572,58 @@
       scheduleTick();
     }
 
+    let rafPeriodMs = 16.67;
+    let lastRafNow = 0;
+    let aotPumpStarted = false;
+    function pumpIdleAot() {
+      if (!session?.jitEngine || movieActive) return;
+      const more = session.jitEngine.precompileNextAotBatch(6);
+      if (!more) return;
+      if (typeof requestIdleCallback === 'function') {
+        requestIdleCallback(() => pumpIdleAot(), { timeout: 250 });
+      } else {
+        setTimeout(() => pumpIdleAot(), 120);
+      }
+    }
+
     function scheduleTick() {
       if (!running || !session || movieActive) return;
-      rafId = requestAnimationFrame(() => {
+      rafId = requestAnimationFrame((rafNow) => {
         if (!running || !session || movieActive) return;
+        if (lastRafNow > 0) {
+          const dt = rafNow - lastRafNow;
+          if (dt >= 5 && dt <= 25) {
+            rafPeriodMs = Math.max(6, Math.min(20, rafPeriodMs * 0.85 + dt * 0.15));
+          }
+        }
+        lastRafNow = rafNow;
         const isBooting = session.runtime.frameCount < 14;
-        const wallCapMs = isBooting ? (isCoarsePointer ? 22 : 34) : (isCoarsePointer ? 10 : 14);
+        if (!isBooting && !aotPumpStarted) {
+          aotPumpStarted = true;
+          if (typeof requestIdleCallback === 'function') {
+            requestIdleCallback(() => pumpIdleAot(), { timeout: 250 });
+          } else {
+            setTimeout(() => pumpIdleAot(), 120);
+          }
+        }
+        const q = session.runtime.msgQueue;
+        let hasInteractiveInput = false;
+        for (let i = 0; i < q.length; i++) {
+          const m = q[i].message;
+          if (m !== 0x0200 && m !== 0x0113) {
+            hasInteractiveInput = true;
+            break;
+          }
+        }
+        let wallCapMs;
+        if (isBooting) {
+          wallCapMs = isCoarsePointer ? 22 : Math.min(32, Math.max(16, rafPeriodMs * 2));
+        } else {
+          const base = isCoarsePointer
+            ? Math.min(10, rafPeriodMs * 0.65)
+            : Math.max(5.5, Math.min(12.5, rafPeriodMs * 0.72));
+          wallCapMs = hasInteractiveInput ? Math.max(base, Math.min(14, rafPeriodMs * 0.85)) : base;
+        }
         const sliceBudget = 200000;
         const deadline = performance.now() + wallCapMs;
         let st = CPU_STATUS.RUNNING;
@@ -568,7 +636,10 @@
             break;
           }
           const fcChanged = session.runtime.frameCount !== fcBefore;
-          if (st === CPU_STATUS.YIELD_FRAME && (fcChanged || (!isBooting && session.runtime.msgQueue.length === 0))) {
+          if (
+            st === CPU_STATUS.YIELD_FRAME &&
+            (fcChanged || (!isBooting && (session.runtime.msgQueue.length === 0 || session.runtime.lastYieldReason === 'time_spin')))
+          ) {
             break;
           }
           if (performance.now() >= deadline) break;
@@ -643,7 +714,9 @@
 
     // Full Win32 Mouse & Double-Click Forwarding (letterboxed object-fit: contain aware)
     function canvasCoords(ev) {
-      const rect = canvas.getBoundingClientRect();
+      const rect = cachedCanvasRect && cachedCanvasRect.width > 0 && cachedCanvasRect.height > 0
+        ? cachedCanvasRect
+        : (cachedCanvasRect = canvas.getBoundingClientRect());
       const aspect = lastFrameW / lastFrameH;
       const boxAspect = rect.width / rect.height;
       let renderW = rect.width;

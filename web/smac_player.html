@@ -454,8 +454,15 @@
     });
 
     // Full Win32 Mouse & Double-Click Forwarding
+    let cachedCanvasRect = canvas.getBoundingClientRect();
+    const updateCanvasRect = () => { cachedCanvasRect = canvas.getBoundingClientRect(); };
+    window.addEventListener('resize', updateCanvasRect);
+    window.addEventListener('scroll', updateCanvasRect, { passive: true });
+    if (typeof ResizeObserver !== 'undefined') {
+      new ResizeObserver(updateCanvasRect).observe(canvas);
+    }
     function canvasCoords(ev) {
-      const rect = canvas.getBoundingClientRect();
+      const rect = cachedCanvasRect.width > 0 && cachedCanvasRect.height > 0 ? cachedCanvasRect : canvas.getBoundingClientRect();
       return {
         x: Math.max(0, Math.min(lastFrameW - 1, Math.round(((ev.clientX - rect.left) / rect.width) * lastFrameW))),
         y: Math.max(0, Math.min(lastFrameH - 1, Math.round(((ev.clientY - rect.top) / rect.height) * lastFrameH))),

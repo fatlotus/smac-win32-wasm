@@ -108,9 +108,14 @@ export class Win32Runtime {
     this.cursorShowCount = 0;
     this.inCallbackDepth = 0;
 
+    this.lastTimePollInsts = 0;
+    this.timeSpinStreak = 0;
+    this.lastYieldReason = null;
+
     // DirectDraw surfaces & palette
     this.ddPalette = createDefaultPaletteRGBA();
-    this.paletteDirty = true;
+    this._paletteDirty = true;
+    this.paletteVersion = 1;
     this.ddDisplayWidth = 320;
     this.ddDisplayHeight = 200;
     this.ddDisplayBpp = 8;
@@ -151,6 +156,9 @@ export class Win32Runtime {
     this.thunks = new Map();
     this.comMethodMap = new Map();
     this.nextComThunkVa = COM_THUNK_BASE;
+
+    this._stockWhiteBrush = this._allocHandle({ kind: 'brush', color: 0x00FFFFFF, stock: true });
+    this._stockBlackBrush = this._allocHandle({ kind: 'brush', color: 0x00000000, stock: true });
 
     this._installImportThunks();
     this._setupPreallocatedBuffers();
@@ -197,12 +205,42 @@ export class Win32Runtime {
     this.u32[(FAST_THUNK_STATE_ADDR + FAST_THUNK_OFF.LAST_ERROR) >>> 2] = val >>> 0;
   }
 
+  get paletteDirty() {
+    return this._paletteDirty;
+  }
+
+  set paletteDirty(val) {
+    const b = Boolean(val);
+    this._paletteDirty = b;
+    if (b) this.paletteVersion++;
+  }
+
   syncFastTime() {
     const now = (Date.now() - this.startTimeMs) >>> 0;
     const u32 = this.u32;
     u32[(FAST_THUNK_STATE_ADDR + FAST_THUNK_OFF.TIME_MS) >>> 2] = now;
     u32[(FAST_THUNK_STATE_ADDR + FAST_THUNK_OFF.TIME_POLLS) >>> 2] = 32;
     return now;
+  }
+
+  _handleTimePoll() {
+    const now = this.syncFastTime();
+    this.returnStdcall(0, now);
+    const instsNow = this.getReg(CPU_OFF.INSTS_EXECUTED);
+    const dInsts = (instsNow - this.lastTimePollInsts) >>> 0;
+    this.lastTimePollInsts = instsNow;
+    if (dInsts < 2000) {
+      this.timeSpinStreak++;
+      const threshold = this.traceEnabled ? 32 : 2;
+      if (this.timeSpinStreak >= threshold && this.inCallbackDepth === 0) {
+        this.timeSpinStreak = 0;
+        this.lastYieldReason = 'time_spin';
+        return CPU_STATUS.YIELD_FRAME;
+      }
+    } else {
+      this.timeSpinStreak = 0;
+    }
+    return CPU_STATUS.RUNNING;
   }
 
   ensureCapacity(endAddr) {
@@ -221,7 +259,7 @@ export class Win32Runtime {
 
   _freeBlock(ptr, size) {
     const sz = size | 0;
-    if (!ptr || sz < 4096 || this._freeBlockCount >= 64) return;
+    if (!ptr || sz < 4096 || this._freeBlockCount >= 128) return;
     let bucket = this._freeBlocks.get(sz);
     if (!bucket) {
       bucket = [];
@@ -234,11 +272,22 @@ export class Win32Runtime {
   alloc(size, align = 16) {
     const sz = Math.max(4, size | 0);
     if (sz >= 4096 && align <= 16) {
-      const bucket = this._freeBlocks.get(sz);
+      let bucket = this._freeBlocks.get(sz);
+      let bucketKey = sz;
+      if (!bucket || bucket.length === 0) {
+        const maxReuse = Math.ceil(sz * 1.25);
+        for (const [bSize, bList] of this._freeBlocks.entries()) {
+          if (bSize >= sz && bSize <= maxReuse && bList.length > 0) {
+            bucket = bList;
+            bucketKey = bSize;
+            break;
+          }
+        }
+      }
       if (bucket && bucket.length > 0) {
         const ptr = bucket.pop();
         this._freeBlockCount--;
-        if (bucket.length === 0) this._freeBlocks.delete(sz);
+        if (bucket.length === 0) this._freeBlocks.delete(bucketKey);
         this.u8.fill(0, ptr, ptr + sz);
         return ptr >>> 0;
       }
@@ -448,13 +497,17 @@ export class Win32Runtime {
     this.mouseY = y | 0;
     const wp = buttons >>> 0;
     const lParam = (((this.mouseY & 0xFFFF) << 16) | (this.mouseX & 0xFFFF)) >>> 0;
-    const tail = this.msgQueue.length > 0 ? this.msgQueue[this.msgQueue.length - 1] : null;
-    if (tail && tail.message === WM.MOUSEMOVE && tail.wParam === wp) {
-      tail.lParam = lParam;
-      tail.x = this.mouseX;
-      tail.y = this.mouseY;
-      tail.time = (Date.now() - this.startTimeMs) >>> 0;
-      return;
+    for (let i = this.msgQueue.length - 1; i >= 0; i--) {
+      const m = this.msgQueue[i];
+      if (m.message === WM.TIMER) continue;
+      if (m.message === WM.MOUSEMOVE && m.wParam === wp) {
+        m.lParam = lParam;
+        m.x = this.mouseX;
+        m.y = this.mouseY;
+        m.time = (Date.now() - this.startTimeMs) >>> 0;
+        return;
+      }
+      break;
     }
     this.pushMessage(WM.MOUSEMOVE, wp, lParam);
   }
@@ -1043,11 +1096,13 @@ export class Win32Runtime {
             back.bufPtr = tmp;
             rt._emitPresent(s);
             rt.returnStdcall(3, 0);
+            rt.lastYieldReason = 'present';
             return CPU_STATUS.YIELD_FRAME;
           }
         }
         rt._emitPresent(presentSurf);
         rt.returnStdcall(3, 0);
+        rt.lastYieldReason = 'present';
         return CPU_STATUS.YIELD_FRAME;
       }},
       { offset: 0x30, name: 'GetAttachedSurface', fn: () => {
@@ -1106,7 +1161,12 @@ export class Win32Runtime {
         rt._writeSurfaceDesc(lpOutDesc, s);
         return rt.returnStdcall(5, 0);
       }},
-      { offset: 0x68, name: 'ReleaseDC', fn: () => rt.returnStdcall(2, 0) },
+      { offset: 0x68, name: 'ReleaseDC', fn: () => {
+        const hDc = rt.readArg(1);
+        const obj = rt.gdiObjects.get(hDc);
+        if (obj && obj.kind === 'dd_dc') rt.gdiObjects.delete(hDc);
+        return rt.returnStdcall(2, 0);
+      }},
       { offset: 0x6C, name: 'Restore', fn: () => rt.returnStdcall(1, 0) },
       { offset: 0x70, name: 'SetClipper', fn: () => {
         const s = rt.ddSurfaces.get(rt.readArg(0));
@@ -1269,7 +1329,7 @@ export class Win32Runtime {
       if (p) rt.dv.setUint32(p, 68, true);
       return rt.returnStdcall(1, 0);
     });
-    reg('KERNEL32.dll', 'GetTickCount', (rt) => rt.returnStdcall(0, rt.syncFastTime()));
+    reg('KERNEL32.dll', 'GetTickCount', (rt) => rt._handleTimePoll());
     reg('KERNEL32.dll', 'QueryPerformanceCounter', (rt) => {
       const p = rt.readArg(0);
       const us = BigInt(Math.floor((Date.now() - rt.startTimeMs) * 1000));
@@ -1283,6 +1343,7 @@ export class Win32Runtime {
     });
     reg('KERNEL32.dll', 'Sleep', (rt) => {
       rt.returnStdcall(1, 0);
+      rt.lastYieldReason = 'sleep';
       return CPU_STATUS.YIELD_FRAME;
     });
     reg('KERNEL32.dll', 'VirtualAlloc', (rt) => {
@@ -1585,12 +1646,20 @@ export class Win32Runtime {
       const filterMin = rt.readArg(2) >>> 0;
       const filterMax = rt.readArg(3) >>> 0;
       const remove = rt.readArg(4);
-      const inRange = (m) => (filterMin === 0 && filterMax === 0) || (m >= filterMin && m <= filterMax);
+      const noFilter = filterMin === 0 && filterMax === 0;
       let msg = null;
-      const idx = rt.msgQueue.findIndex((m) => inRange(m.message));
+      const q = rt.msgQueue;
+      let idx = -1;
+      for (let i = 0; i < q.length; i++) {
+        const m = q[i].message;
+        if (noFilter || (m >= filterMin && m <= filterMax)) {
+          idx = i;
+          break;
+        }
+      }
       if (idx >= 0) {
-        msg = (remove & 1) ? rt.msgQueue.splice(idx, 1)[0] : rt.msgQueue[idx];
-      } else if (rt.dirtyPaint && inRange(WM.PAINT)) {
+        msg = (remove & 1) ? q.splice(idx, 1)[0] : q[idx];
+      } else if (rt.dirtyPaint && (noFilter || (WM.PAINT >= filterMin && WM.PAINT <= filterMax))) {
         if (remove & 1) rt.dirtyPaint = false;
         msg = { hwnd: rt.primaryHwnd || 0x1001, message: WM.PAINT, wParam: 0, lParam: 0, time: 0, x: rt.mouseX, y: rt.mouseY };
       }
@@ -1606,6 +1675,7 @@ export class Win32Runtime {
         rt.emptyPeekStreak = (rt.emptyPeekStreak || 0) + 1;
         if (rt.emptyPeekStreak >= 12 && rt.inCallbackDepth === 0) {
           rt.emptyPeekStreak = 0;
+          rt.lastYieldReason = 'idle_peek';
           return CPU_STATUS.YIELD_FRAME;
         }
         return CPU_STATUS.RUNNING;
@@ -1627,17 +1697,26 @@ export class Win32Runtime {
       const lpMsg = rt.readArg(0);
       const filterMin = rt.readArg(2) >>> 0;
       const filterMax = rt.readArg(3) >>> 0;
-      const inRange = (m) => (filterMin === 0 && filterMax === 0) || (m >= filterMin && m <= filterMax);
+      const noFilter = filterMin === 0 && filterMax === 0;
       let msg = null;
-      const idx = rt.msgQueue.findIndex((m) => inRange(m.message));
+      const q = rt.msgQueue;
+      let idx = -1;
+      for (let i = 0; i < q.length; i++) {
+        const m = q[i].message;
+        if (noFilter || (m >= filterMin && m <= filterMax)) {
+          idx = i;
+          break;
+        }
+      }
       if (idx >= 0) {
-        msg = rt.msgQueue.splice(idx, 1)[0];
-      } else if (rt.dirtyPaint && inRange(WM.PAINT)) {
+        msg = q.splice(idx, 1)[0];
+      } else if (rt.dirtyPaint && (noFilter || (WM.PAINT >= filterMin && WM.PAINT <= filterMax))) {
         rt.dirtyPaint = false;
         msg = { hwnd: rt.primaryHwnd || 0x1001, message: WM.PAINT, wParam: 0, lParam: 0, time: 0, x: rt.mouseX, y: rt.mouseY };
       }
       if (!msg) {
         // Yield cleanly without advancing EIP/ESP so next frame resumes GetMessageA!
+        rt.lastYieldReason = 'get_msg';
         return CPU_STATUS.YIELD_FRAME;
       }
       if (lpMsg) {
@@ -1729,7 +1808,14 @@ export class Win32Runtime {
     });
     reg('USER32.dll', 'EndPaint', (rt) => rt.returnStdcall(2, 1));
     reg('USER32.dll', 'GetDC', (rt) => rt.returnStdcall(1, rt._allocHandle({ kind: 'win_dc', hwnd: rt.readArg(0) })));
-    reg('USER32.dll', 'ReleaseDC', (rt) => rt.returnStdcall(2, 1));
+    reg('USER32.dll', 'ReleaseDC', (rt) => {
+      const hDc = rt.readArg(1);
+      const obj = rt.gdiObjects.get(hDc);
+      if (obj && (obj.kind === 'win_dc' || obj.kind === 'mem_dc' || obj.kind === 'dd_dc')) {
+        rt.gdiObjects.delete(hDc);
+      }
+      return rt.returnStdcall(2, 1);
+    });
     reg('USER32.dll', 'GetClientRect', (rt) => {
       const p = rt.readArg(1);
       if (p) {
@@ -1833,7 +1919,14 @@ export class Win32Runtime {
     reg('GDI32.dll', 'CreateCompatibleDC', (rt) => {
       return rt.returnStdcall(1, rt._allocHandle({ kind: 'mem_dc', bitmap: 0 }));
     });
-    reg('GDI32.dll', 'DeleteDC', (rt) => rt.returnStdcall(1, 1));
+    reg('GDI32.dll', 'DeleteDC', (rt) => {
+      const hDc = rt.readArg(0);
+      const obj = rt.gdiObjects.get(hDc);
+      if (obj && (obj.kind === 'mem_dc' || obj.kind === 'win_dc' || obj.kind === 'dd_dc')) {
+        rt.gdiObjects.delete(hDc);
+      }
+      return rt.returnStdcall(1, 1);
+    });
     reg('GDI32.dll', 'CreateDIBSection', (rt) => {
       const pbmi = rt.readArg(1);
       const ppvBits = rt.readArg(3);
@@ -1843,7 +1936,7 @@ export class Win32Runtime {
       const bpp = rt.dv.getUint16(pbmi + 14, true) || 8;
       const bytesPerPx = bpp === 32 ? 4 : bpp === 16 ? 2 : 1;
       const pitch = (w * bytesPerPx + 3) & ~3;
-      const allocSize = pitch * h + 64;
+      const allocSize = (pitch * h + 64 + 4095) & ~4095;
       const bitsPtr = rt.alloc(allocSize, 16);
       // Re-fetch rt.dv / rt.u8 because rt.alloc() may grow WebAssembly.Memory and detach old views
       if (ppvBits) rt.dv.setUint32(ppvBits, bitsPtr, true);
@@ -1926,7 +2019,7 @@ export class Win32Runtime {
     reg('GDI32.dll', 'DeleteObject', (rt) => {
       const hObj = rt.readArg(0);
       const obj = rt.gdiObjects.get(hObj);
-      if (obj) {
+      if (obj && !obj.stock) {
         rt.gdiObjects.delete(hObj);
         if (obj.kind === 'dib' && obj.bitsPtr && obj.allocSize >= 4096) {
           rt._freeBlock(obj.bitsPtr, obj.allocSize);
@@ -2005,7 +2098,11 @@ export class Win32Runtime {
       const srcSurf = rt._resolveDcSurface(hDcSrc);
 
       const dib = srcDc ? rt.gdiObjects.get(srcDc.bitmap) : null;
-      if (dstDc?.kind === 'win_dc' && dib && dib.kind === 'dib' && dx === 0 && dy === 0 && sx === 0 && sy === 0) {
+      const zeroCopyDib = dstDc?.kind === 'win_dc' && dib && dib.kind === 'dib' && (
+        (dx === 0 && dy === 0 && sx === 0 && sy === 0) ||
+        (rop === 0x00CC0020 && dx === sx && dy === sy && dstSurf && dib.width === dstSurf.width && dib.height === dstSurf.height)
+      );
+      if (zeroCopyDib) {
         rt._emitPresent({
           bufPtr: dib.bitsPtr,
           width: dib.width,
@@ -2040,7 +2137,11 @@ export class Win32Runtime {
         rt._emitPresent(dstDc.surface);
       }
       rt.returnStdcall(9, 1);
-      return rt.inCallbackDepth === 0 && dstDc?.kind === 'win_dc' ? CPU_STATUS.YIELD_FRAME : CPU_STATUS.RUNNING;
+      if (rt.inCallbackDepth === 0 && dstDc?.kind === 'win_dc') {
+        rt.lastYieldReason = 'present';
+        return CPU_STATUS.YIELD_FRAME;
+      }
+      return CPU_STATUS.RUNNING;
     });
     reg('GDI32.dll', 'StretchBlt', (rt) => {
       const hDcDst = rt.readArg(0);
@@ -2151,8 +2252,8 @@ export class Win32Runtime {
     reg('GDI32.dll', 'RealizePalette', (rt) => rt.returnStdcall(1, 0));
     reg('GDI32.dll', 'GetStockObject', (rt) => {
       const idx = rt.readArg(0);
-      if (idx === 0) return rt.returnStdcall(1, rt._allocHandle({ kind: 'brush', color: 0x00FFFFFF }));
-      if (idx === 4) return rt.returnStdcall(1, rt._allocHandle({ kind: 'brush', color: 0x00000000 }));
+      if (idx === 0) return rt.returnStdcall(1, rt._stockWhiteBrush);
+      if (idx === 4) return rt.returnStdcall(1, rt._stockBlackBrush);
       return rt.returnStdcall(1, 0x30001);
     });
     reg('GDI32.dll', 'CreateSolidBrush', (rt) => {
@@ -2255,6 +2356,7 @@ export class Win32Runtime {
           text,
           colorRef: dc?.textColor ?? 0x00FFFFFF,
           paletteRGBA: surf.paletteRGBA || rt.ddPalette,
+          paletteVersion: surf.paletteRGBA ? -1 : rt.paletteVersion,
           opaque: dc?.bkMode === 2,
           bkColorRef: dc?.bkColor ?? 0,
           font,
@@ -2409,7 +2511,7 @@ export class Win32Runtime {
     });
 
     // === WINMM.dll ===
-    reg('WINMM.dll', 'timeGetTime', (rt) => rt.returnStdcall(0, rt.syncFastTime()));
+    reg('WINMM.dll', 'timeGetTime', (rt) => rt._handleTimePoll());
     reg('WINMM.dll', 'timeBeginPeriod', (rt) => rt.returnStdcall(1, 0));
     reg('WINMM.dll', 'timeEndPeriod', (rt) => rt.returnStdcall(1, 0));
     reg('WINMM.dll', 'timeSetEvent', (rt) => {

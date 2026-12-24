@@ -1222,6 +1222,437 @@ test('in-WASM fast thunks bypass JS dispatchThunk and preserve exact Win32 seman
   assert.equal(rt.u32[(FAST_THUNK_STATE_ADDR + FAST_THUNK_OFF.TIME_POLLS) >>> 2], 32);
 });
 
+test('static switch jump-table recovery and inline br_table dispatch (in-bounds & out-of-bounds)', async () => {
+  const memory = new WebAssembly.Memory({ initial: 1024, maximum: 4096 });
+  const u8 = new Uint8Array(memory.buffer);
+  const dv = new DataView(memory.buffer);
+  const entry = 0x401000;
+  const tableVa = 0x402000;
+  const case0 = 0x401020;
+  const case1 = 0x401030;
+  const case2 = 0x401040;
+  const oobTarget = 0x401050;
 
+  // jmp dword ptr [edx*4 + 0x00402000]  => FF 24 95 00 20 40 00
+  u8.set([0xFF, 0x24, 0x95, 0x00, 0x20, 0x40, 0x00], entry);
+  // case0: mov eax, 11; ret
+  u8.set([0xB8, 11, 0, 0, 0, 0xC3], case0);
+  // case1: mov eax, 22; ret
+  u8.set([0xB8, 22, 0, 0, 0, 0xC3], case1);
+  // case2: mov eax, 33; ret
+  u8.set([0xB8, 33, 0, 0, 0, 0xC3], case2);
+  // oob: mov eax, 99; ret
+  u8.set([0xB8, 99, 0, 0, 0, 0xC3], oobTarget);
 
+  dv.setUint32(tableVa + 0, case0, true);
+  dv.setUint32(tableVa + 4, case1, true);
+  dv.setUint32(tableVa + 8, case2, true);
+  dv.setUint32(tableVa + 12, 0, true); // terminator
 
+  const fakePe = {
+    imageBase: 0x400000,
+    entryPointVa: entry,
+    sizeOfImage: 0x3000,
+    sections: [
+      { va: 0x401000, virtualAddress: 0x1000, virtualSize: 0x1000, rawSize: 0x1000, isExecutable: true, isWritable: false },
+      { va: 0x402000, virtualAddress: 0x2000, virtualSize: 0x1000, rawSize: 0x1000, isExecutable: false, isWritable: false },
+    ],
+    imports: [],
+    importsByIatVa: new Map(),
+    importsByThunkVa: new Map(),
+  };
+
+  const cfg = recoverCFG(fakePe, u8, { entryRoots: [entry], maxBlocks: 16, skipCallbackScan: true });
+  const entryBlk = cfg.blockByVa.get(entry);
+  assert.ok(entryBlk?.jumpTable, 'Expected jumpTable metadata on indirect switch jump');
+  assert.deepEqual(entryBlk.jumpTable.targets, [case0, case1, case2]);
+  assert.equal(cfg.blockByVa.get(case0).funcId, entryBlk.funcId, 'Switch cases should stay in same function');
+
+  const compiled = compileCFGToWasm(cfg, { blockDirAddr: 0x30000, emitWat: false });
+  assert.equal(WebAssembly.validate(compiled.wasmBytes), true);
+  const inst = await WebAssembly.instantiate(await WebAssembly.compile(compiled.wasmBytes), {
+    env: { memory, win32_thunk: () => 0, x87_exec: () => 0, interp_one: () => 0 },
+  });
+
+  const runCase = (edx) => {
+    const sp = 0x3F0000;
+    dv.setUint32(sp, ENTRY_RET_VA, true);
+    dv.setUint32(CPU_STATE_ADDR + CPU_OFF.ESP, sp, true);
+    dv.setUint32(CPU_STATE_ADDR + CPU_OFF.EIP, entry, true);
+    dv.setUint32(CPU_STATE_ADDR + CPU_OFF.EDX, edx, true);
+    dv.setUint32(CPU_STATE_ADDR + CPU_OFF.EAX, 0, true);
+    dv.setUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, CPU_STATUS.RUNNING, true);
+    const st = inst.exports.run_slice(32);
+    return { st, eax: dv.getUint32(CPU_STATE_ADDR + CPU_OFF.EAX, true), eip: dv.getUint32(CPU_STATE_ADDR + CPU_OFF.EIP, true) };
+  };
+
+  assert.deepEqual(runCase(0), { st: CPU_STATUS.HALTED, eax: 11, eip: ENTRY_RET_VA });
+  assert.deepEqual(runCase(1), { st: CPU_STATUS.HALTED, eax: 22, eip: ENTRY_RET_VA });
+  assert.deepEqual(runCase(2), { st: CPU_STATUS.HALTED, eax: 33, eip: ENTRY_RET_VA });
+
+  // Out-of-bounds index falls back to loading table[3] (0) and returning UNMAPPED_EIP
+  dv.setUint32(tableVa + 12, oobTarget, true); // write past recovered 3-entry table? Test with edx=3 pointing to 0
+  dv.setUint32(tableVa + 12, 0, true);
+  const oob = runCase(3);
+  assert.equal(oob.st, CPU_STATUS.UNMAPPED_EIP);
+  assert.equal(oob.eip, 0);
+});
+
+test('native in-WASM x87 FPU matches x87_fpu.js with zero x87_exec JS crossings', async () => {
+  const memory = new WebAssembly.Memory({ initial: 1024, maximum: 4096 });
+  const u8 = new Uint8Array(memory.buffer);
+  const dv = new DataView(memory.buffer);
+  const entry = 0x401000;
+  const data = 0x401500;
+  const f32Addr = data + 0;
+  const i32InAddr = data + 4;
+  const f64InAddr = data + 8;
+  const f32OutAddr = data + 16;
+  const i32OutAddr = data + 20;
+  const cwAddr = data + 24;
+  const f64BAddr = data + 32;
+
+  dv.setFloat32(f32Addr, 2.5, true);
+  dv.setInt32(i32InAddr, 7, true);
+  dv.setFloat64(f64InAddr, 1.25, true);
+  dv.setFloat64(f64BAddr, 10.0, true);
+  dv.setUint16(cwAddr, 0x0F7F, true); // MSVC chop toward zero
+
+  const le32 = (v) => [v & 0xFF, (v >>> 8) & 0xFF, (v >>> 16) & 0xFF, (v >>> 24) & 0xFF];
+  // Program:
+  //   fldcw [cwAddr]            ; D9 2D imm32
+  //   fild dword [i32InAddr]    ; DB 05 imm32  -> st0 = 7
+  //   fld dword [f32Addr]       ; D9 05 imm32  -> st0 = 2.5, st1 = 7
+  //   fmulp st(1), st(0)        ; DE C9        -> st0 = 17.5
+  //   fadd qword [f64InAddr]    ; DC 05 imm32  -> st0 = 18.75
+  //   fld qword [f64BAddr]      ; DD 05 imm32  -> st0 = 10, st1 = 18.75
+  //   fxch st(1)                ; D9 C9        -> st0 = 18.75, st1 = 10
+  //   fsub st(0), st(1)         ; D8 E1        -> st0 = 8.75, st1 = 10
+  //   fdivr st(0), st(1)        ; D8 F9        -> st0 = 10 / 8.75 = 1.142857...
+  //   fst dword [f32OutAddr]    ; D9 15 imm32
+  //   fcomp st(1)               ; D8 D9        -> 1.142857 < 10 -> C0=1 (0x0100)
+  //   fnstsw ax                 ; DF E0
+  //   fistp dword [i32OutAddr]  ; DB 1D imm32  -> chop(10) = 10
+  //   ret                       ; C3
+  const code = [
+    0xD9, 0x2D, ...le32(cwAddr),
+    0xDB, 0x05, ...le32(i32InAddr),
+    0xD9, 0x05, ...le32(f32Addr),
+    0xDE, 0xC9,
+    0xDC, 0x05, ...le32(f64InAddr),
+    0xDD, 0x05, ...le32(f64BAddr),
+    0xD9, 0xC9,
+    0xD8, 0xE1,
+    0xD8, 0xF9,
+    0xD9, 0x15, ...le32(f32OutAddr),
+    0xD8, 0xD9,
+    0xDF, 0xE0,
+    0xDB, 0x1D, ...le32(i32OutAddr),
+    0xC3,
+  ];
+  u8.set(code, entry);
+
+  // Compute reference via JS x87_fpu.js first
+  initFpu(memory);
+  const fakePe = {
+    imageBase: 0x400000,
+    entryPointVa: entry,
+    sizeOfImage: 0x2000,
+    sections: [{ va: entry, virtualAddress: 0x1000, virtualSize: 0x1000, rawSize: 0x1000, isExecutable: true, isWritable: false }],
+    imports: [],
+    importsByIatVa: new Map(),
+    importsByThunkVa: new Map(),
+  };
+  let va = entry;
+  while (va < entry + code.length - 1) {
+    const insn = decodeInstruction(u8, va, fakePe.importsByIatVa);
+    if (insn.op === 'X87') execX87(memory, insn, dv);
+    va += insn.len;
+  }
+  const refF32 = dv.getFloat32(f32OutAddr, true);
+  const refI32 = dv.getInt32(i32OutAddr, true);
+  const refAx = dv.getUint32(CPU_STATE_ADDR + CPU_OFF.EAX, true) & 0xFFFF;
+
+  // Reset outputs & run via native WASM x87 codegen
+  initFpu(memory);
+  dv.setFloat32(f32OutAddr, 0, true);
+  dv.setInt32(i32OutAddr, 0, true);
+  const sp = 0x3F0000;
+  dv.setUint32(sp, ENTRY_RET_VA, true);
+  dv.setUint32(CPU_STATE_ADDR + CPU_OFF.EAX, 0xABCD0000, true);
+  dv.setUint32(CPU_STATE_ADDR + CPU_OFF.ESP, sp, true);
+  dv.setUint32(CPU_STATE_ADDR + CPU_OFF.EIP, entry, true);
+  dv.setUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, CPU_STATUS.RUNNING, true);
+
+  let x87Calls = 0;
+  const cfg = recoverCFG(fakePe, u8, { entryRoots: [entry], maxBlocks: 8, skipCallbackScan: true });
+  const compiled = compileCFGToWasm(cfg, { blockDirAddr: 0x30000, emitWat: false });
+  assert.equal(WebAssembly.validate(compiled.wasmBytes), true);
+  const inst = await WebAssembly.instantiate(await WebAssembly.compile(compiled.wasmBytes), {
+    env: {
+      memory,
+      win32_thunk: () => 0,
+      x87_exec: () => { x87Calls++; return 0; },
+      interp_one: () => 0,
+    },
+  });
+  const st = inst.exports.run_slice(16);
+  assert.equal(st, CPU_STATUS.HALTED);
+  assert.equal(x87Calls, 0, 'Expected zero JS x87_exec fallback calls');
+  assert.equal(dv.getFloat32(f32OutAddr, true), refF32);
+  assert.equal(dv.getInt32(i32OutAddr, true), refI32);
+  assert.equal(dv.getInt32(i32OutAddr, true), 10);
+  const wasmEax = dv.getUint32(CPU_STATE_ADDR + CPU_OFF.EAX, true);
+  assert.equal(wasmEax >>> 16, 0xABCD, 'FNSTSW AX must preserve upper 16 bits of EAX');
+  assert.equal(wasmEax & 0x4500, refAx & 0x4500, 'FPU condition bits C3/C2/C0 must match');
+  assert.equal(wasmEax & 0x0100, 0x0100, 'Expected C0=1 for 1.14 < 10');
+
+  // Verify FISTP chop rounding on negative & positive fractional values
+  const chopCode = [
+    0xD9, 0x2D, ...le32(cwAddr),
+    0xDD, 0x05, ...le32(f64InAddr), // 1.25 -> chop 1
+    0xDB, 0x1D, ...le32(i32OutAddr),
+    0xC3,
+  ];
+  u8.set(chopCode, entry + 0x100);
+  dv.setFloat64(f64InAddr, -3.9, true);
+  dv.setUint32(sp, ENTRY_RET_VA, true);
+  dv.setUint32(CPU_STATE_ADDR + CPU_OFF.ESP, sp, true);
+  dv.setUint32(CPU_STATE_ADDR + CPU_OFF.EIP, entry + 0x100, true);
+  dv.setUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, CPU_STATUS.RUNNING, true);
+  const cfg2 = recoverCFG(fakePe, u8, { entryRoots: [entry + 0x100], maxBlocks: 8, skipCallbackScan: true });
+  const comp2 = compileCFGToWasm(cfg2, { blockDirAddr: 0x30200, emitWat: false });
+  const inst2 = await WebAssembly.instantiate(await WebAssembly.compile(comp2.wasmBytes), {
+    env: { memory, win32_thunk: () => 0, x87_exec: () => { x87Calls++; return 0; }, interp_one: () => 0 },
+  });
+  assert.equal(inst2.exports.run_slice(8), CPU_STATUS.HALTED);
+  assert.equal(x87Calls, 0);
+  assert.equal(dv.getInt32(i32OutAddr, true), -3);
+});
+
+test('fused DEC/INC/AND/OR/XOR + Jcc dead-flag branches match x86 semantics', async () => {
+  const runAsm = async (code, { eax = 0, ebx = 0, ecx = 0 } = {}) => {
+    const memory = new WebAssembly.Memory({ initial: 1024, maximum: 1024 });
+    const u8 = new Uint8Array(memory.buffer);
+    const dv = new DataView(memory.buffer);
+    const entry = 0x401000;
+    u8.set(code, entry);
+    const fakePe = {
+      imageBase: 0x400000,
+      entryPointVa: entry,
+      sizeOfImage: 0x2000,
+      sections: [{ va: entry, virtualAddress: 0x1000, virtualSize: 0x1000, rawSize: 0x1000, isExecutable: true, isWritable: false }],
+      imports: [],
+      importsByIatVa: new Map(),
+      importsByThunkVa: new Map(),
+    };
+    const cfg = recoverCFG(fakePe, u8, { entryRoots: [entry], maxBlocks: 16, skipCallbackScan: true });
+    const compiled = compileCFGToWasm(cfg, { blockDirAddr: 0x30000, emitWat: false });
+    assert.equal(WebAssembly.validate(compiled.wasmBytes), true);
+    const inst = await WebAssembly.instantiate(await WebAssembly.compile(compiled.wasmBytes), {
+      env: { memory, win32_thunk: () => 0, x87_exec: () => 0, interp_one: () => 0 },
+    });
+    const sp = 0x3F0000;
+    dv.setUint32(sp, ENTRY_RET_VA, true);
+    dv.setUint32(CPU_STATE_ADDR + CPU_OFF.EAX, eax >>> 0, true);
+    dv.setUint32(CPU_STATE_ADDR + CPU_OFF.EBX, ebx >>> 0, true);
+    dv.setUint32(CPU_STATE_ADDR + CPU_OFF.ECX, ecx >>> 0, true);
+    dv.setUint32(CPU_STATE_ADDR + CPU_OFF.ESP, sp, true);
+    dv.setUint32(CPU_STATE_ADDR + CPU_OFF.EIP, entry, true);
+    dv.setUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, CPU_STATUS.RUNNING, true);
+    assert.equal(inst.exports.run_slice(1000), CPU_STATUS.HALTED);
+    return {
+      eax: dv.getUint32(CPU_STATE_ADDR + CPU_OFF.EAX, true),
+      ecx: dv.getUint32(CPU_STATE_ADDR + CPU_OFF.ECX, true),
+    };
+  };
+
+  // Fused DEC ECX; JNZ loop (adds 3 to EAX per iteration)
+  const decLoop = [
+    0x83, 0xC0, 0x03, // add eax, 3
+    0x49,             // dec ecx
+    0x75, 0xFA,       // jnz -6
+    0xC3,             // ret
+  ];
+  assert.deepEqual(await runAsm(decLoop, { eax: 0, ecx: 10 }), { eax: 30, ecx: 0 });
+
+  // Fused INC EAX; JS neg
+  const incJs = [0x40, 0x78, 0x03, 0x31, 0xC9, 0xC3, 0x41, 0xC3]; // inc eax; js +3; xor ecx, ecx; ret; inc ecx; ret
+  assert.deepEqual(await runAsm(incJs, { eax: -2, ecx: 0 }), { eax: 0xFFFFFFFF, ecx: 1 });
+  assert.deepEqual(await runAsm(incJs, { eax: -1, ecx: 0 }), { eax: 0, ecx: 0 });
+
+  // Fused AND EAX, EBX; JZ taken
+  const andJz = [0x21, 0xD8, 0x74, 0x03, 0x31, 0xC9, 0xC3, 0x41, 0xC3];
+  assert.deepEqual(await runAsm(andJz, { eax: 0x0F, ebx: 0xF0, ecx: 0 }), { eax: 0, ecx: 1 });
+  assert.deepEqual(await runAsm(andJz, { eax: 0x0F, ebx: 0x03, ecx: 0 }), { eax: 3, ecx: 0 });
+
+  // Fused OR EAX, EBX; JG taken (signed > 0)
+  const orJg = [0x09, 0xD8, 0x7F, 0x03, 0x31, 0xC9, 0xC3, 0x41, 0xC3];
+  assert.deepEqual(await runAsm(orJg, { eax: 0, ebx: 5, ecx: 0 }), { eax: 5, ecx: 1 });
+  assert.deepEqual(await runAsm(orJg, { eax: -1, ebx: 0, ecx: 0 }), { eax: 0xFFFFFFFF, ecx: 0 });
+
+  // Fused XOR EAX, EBX; JLE taken (signed <= 0)
+  const xorJle = [0x31, 0xD8, 0x7E, 0x03, 0x31, 0xC9, 0xC3, 0x41, 0xC3];
+  assert.deepEqual(await runAsm(xorJle, { eax: 7, ebx: 7, ecx: 0 }), { eax: 0, ecx: 1 });
+  assert.deepEqual(await runAsm(xorJle, { eax: 7, ebx: 3, ecx: 0 }), { eax: 4, ecx: 0 });
+});
+
+test('Win32Runtime time_spin yield, BitBlt full-screen DIB fast path, GetStockObject reuse, and WM_TIMER coalescing', () => {
+  const memory = new WebAssembly.Memory({ initial: 1024, maximum: 1024 });
+  const fakePe = {
+    imageBase: 0x400000,
+    entryPointVa: 0x401000,
+    sizeOfImage: 0x1000,
+    sections: [],
+    imports: [],
+    importsByIatVa: new Map(),
+    importsByThunkVa: new Map(),
+  };
+  let presentedFrame = null;
+  const rt = new Win32Runtime({
+    memory,
+    pe: fakePe,
+    traceEnabled: false,
+    onPresent: (f) => { presentedFrame = f; },
+  });
+  const handlers = rt._buildWin32Handlers();
+  const esp = 0x3F0000;
+
+  // 1) timeGetTime tight spin yields with lastYieldReason === 'time_spin'
+  const timeGetTime = handlers.get('winmm.dll!timegettime');
+  rt.setReg(CPU_OFF.INSTS_EXECUTED, 10000);
+  rt.dv.setUint32(esp, 0x401000, true);
+  rt.setReg(CPU_OFF.ESP, esp);
+  assert.equal(timeGetTime(rt), CPU_STATUS.RUNNING);
+  rt.setReg(CPU_OFF.INSTS_EXECUTED, 10050);
+  rt.dv.setUint32(esp, 0x401000, true);
+  rt.setReg(CPU_OFF.ESP, esp);
+  assert.equal(timeGetTime(rt), CPU_STATUS.RUNNING);
+  rt.setReg(CPU_OFF.INSTS_EXECUTED, 10100);
+  rt.dv.setUint32(esp, 0x401000, true);
+  rt.setReg(CPU_OFF.ESP, esp);
+  assert.equal(timeGetTime(rt), CPU_STATUS.YIELD_FRAME);
+  assert.equal(rt.lastYieldReason, 'time_spin');
+
+  // 2) BitBlt partial-rect SRCCOPY from matching full-screen DIB skips CPU conversion into gdiScreenPtr
+  rt.gdiScreenW = 64;
+  rt.gdiScreenH = 64;
+  rt.gdiScreenBpp = 32;
+  const hWinDc = rt._allocHandle({ kind: 'win_dc', hwnd: 1 });
+  const hMemDc = rt._allocHandle({ kind: 'mem_dc', bitmap: 0 });
+  const bitsPtr = rt.alloc(64 * 64, 16);
+  rt.u8[bitsPtr] = 0x42;
+  const hDib = rt._allocHandle({ kind: 'dib', width: 64, height: 64, bpp: 8, pitch: 64, bitsPtr, allocSize: 4096, topDown: true });
+  rt.gdiObjects.get(hMemDc).bitmap = hDib;
+  const origBlit = rt._blitSurfaceRect.bind(rt);
+  let blitCalls = 0;
+  rt._blitSurfaceRect = (...args) => { blitCalls++; return origBlit(...args); };
+  const bitBlt = handlers.get('gdi32.dll!bitblt');
+  rt.dv.setUint32(esp + 0, 0x401000, true);
+  rt.dv.setUint32(esp + 4, hWinDc, true);
+  rt.dv.setInt32(esp + 8, 10, true);
+  rt.dv.setInt32(esp + 12, 12, true);
+  rt.dv.setInt32(esp + 16, 20, true);
+  rt.dv.setInt32(esp + 20, 24, true);
+  rt.dv.setUint32(esp + 24, hMemDc, true);
+  rt.dv.setInt32(esp + 28, 10, true);
+  rt.dv.setInt32(esp + 32, 12, true);
+  rt.dv.setUint32(esp + 36, 0x00CC0020, true);
+  rt.setReg(CPU_OFF.ESP, esp);
+  assert.equal(bitBlt(rt), CPU_STATUS.YIELD_FRAME);
+  assert.equal(rt.lastYieldReason, 'present');
+  assert.equal(blitCalls, 0, 'Partial-rect full-screen DIB BitBlt should take zero-copy path');
+  assert.equal(presentedFrame.fbPtr, bitsPtr);
+
+  // 3) GetStockObject reuses pre-allocated handles and DeleteObject does not remove them
+  const getStock = handlers.get('gdi32.dll!getstockobject');
+  const delObj = handlers.get('gdi32.dll!deleteobject');
+  const countBefore = rt.gdiObjects.size;
+  rt.dv.setUint32(esp + 0, 0x401000, true);
+  rt.dv.setUint32(esp + 4, 0, true);
+  rt.setReg(CPU_OFF.ESP, esp);
+  getStock(rt);
+  const hWhite1 = rt.getReg(CPU_OFF.EAX);
+  rt.dv.setUint32(esp + 0, 0x401000, true);
+  rt.dv.setUint32(esp + 4, hWhite1, true);
+  rt.setReg(CPU_OFF.ESP, esp);
+  delObj(rt);
+  rt.dv.setUint32(esp + 0, 0x401000, true);
+  rt.dv.setUint32(esp + 4, 0, true);
+  rt.setReg(CPU_OFF.ESP, esp);
+  getStock(rt);
+  assert.equal(rt.getReg(CPU_OFF.EAX), hWhite1);
+  assert.equal(rt.gdiObjects.size, countBefore);
+
+  // 4) pushMouseMove coalesces backwards across trailing WM_TIMER messages
+  rt.msgQueue.length = 0;
+  rt.pushMouseMove(10, 10, 0);
+  rt.pushMessage(WM.TIMER, 1, 0);
+  rt.pushMouseMove(25, 30, 0);
+  assert.equal(rt.msgQueue.length, 2);
+  assert.equal(rt.msgQueue[0].message, WM.MOUSEMOVE);
+  assert.equal(rt.msgQueue[0].x, 25);
+  assert.equal(rt.msgQueue[0].y, 30);
+  assert.equal(rt.msgQueue[1].message, WM.TIMER);
+});
+
+test('WasmJitEngine coalesces hot cross-region edges into super-region and precompiles AOT batches', async () => {
+  const { WasmJitEngine } = await import('../src/jit_engine.js');
+  const memory = new WebAssembly.Memory({ initial: 1024, maximum: 4096 });
+  const u8 = new Uint8Array(memory.buffer);
+  const dv = new DataView(memory.buffer);
+
+  // Region A @ 0x401000: dec ecx; jz done; jmp eax (eax=0x401200)
+  // Region B @ 0x401200: jmp ebx (ebx=0x401000)
+  // (indirect jmp keeps them in separate regions on initial compile!)
+  const vaA = 0x401000;
+  const vaB = 0x401200;
+  const vaDone = 0x401010;
+  u8.set([0x49, 0x74, 0x0D, 0xFF, 0xE0], vaA); // dec ecx; jz +13 (0x401010); jmp eax
+  u8.set([0xC3], vaDone);                      // ret
+  u8.set([0xFF, 0xE3], vaB);                   // jmp ebx
+
+  const fakePe = {
+    imageBase: 0x400000,
+    entryPointVa: vaA,
+    sizeOfImage: 0x2000,
+    sections: [{ va: 0x401000, virtualAddress: 0x1000, virtualSize: 0x1000, rawSize: 0x1000, isExecutable: true, isWritable: false }],
+    imports: [],
+    importsByIatVa: new Map(),
+    importsByThunkVa: new Map(),
+  };
+  const rt = new Win32Runtime({ memory, pe: fakePe, traceEnabled: false });
+  const jit = new WasmJitEngine({ pe: fakePe, memory, runtime: rt, maxRegionBlocks: 16 });
+  const sp = 0x3F0000;
+  dv.setUint32(sp, ENTRY_RET_VA, true);
+  dv.setUint32(CPU_STATE_ADDR + CPU_OFF.EAX, vaB, true);
+  dv.setUint32(CPU_STATE_ADDR + CPU_OFF.EBX, vaA, true);
+  dv.setUint32(CPU_STATE_ADDR + CPU_OFF.ECX, 400, true);
+  dv.setUint32(CPU_STATE_ADDR + CPU_OFF.ESP, sp, true);
+  dv.setUint32(CPU_STATE_ADDR + CPU_OFF.EIP, vaA, true);
+  dv.setUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, CPU_STATUS.RUNNING, true);
+
+  const st = jit.runSlice(10000);
+  assert.equal(st, CPU_STATUS.HALTED);
+  assert.equal(dv.getUint32(CPU_STATE_ADDR + CPU_OFF.ECX, true), 0);
+  assert.ok(jit.stats.superRegionsCompiled >= 1, `Expected superRegionsCompiled >= 1, got ${jit.stats.superRegionsCompiled}`);
+  assert.equal(jit.blockToRegion.get(vaA), jit.blockToRegion.get(vaB), 'Hot pair should share coalesced super-region');
+
+  // Verify async precompileNextAotBatch compiles SWPK region asynchronously
+  const cfgA = recoverCFG(fakePe, u8, { entryRoots: [vaA], maxBlocks: 8, skipCallbackScan: true });
+  const compA = compileCFGToWasm(cfgA, { blockDirAddr: 0x01000000, emitWat: false });
+  const bundle = serializePrecompiledBundle([{
+    entryVa: vaA,
+    blockDirAddr: 0x01000000,
+    blockCount: cfgA.blocks.length,
+    insnCount: cfgA.insnCount,
+    blockStartVas: new Uint32Array(cfgA.blocks.map((b) => b.startVa)),
+    wasmBytes: compA.wasmBytes,
+  }], { dirCursorEnd: 0x01000100 });
+  const jit2 = new WasmJitEngine({ pe: fakePe, memory, runtime: rt, maxRegionBlocks: 16 });
+  jit2.loadPrecompiledBundle(bundle);
+  assert.equal(jit2.precompileNextAotBatch(4, 10), false);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.ok(jit2.precompiledRegions[0].module instanceof WebAssembly.Module);
+  assert.equal(jit2.precompiledRegions[0].wasmBytes, null);
+});

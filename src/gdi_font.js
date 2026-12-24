@@ -127,6 +127,30 @@ export function findNearestPaletteIndex(paletteRGBA, r, g, b) {
   return best;
 }
 
+const _palLookupCache = new Map();
+let _palCacheRef = null;
+let _palCacheVersion = -1;
+
+export function findNearestPaletteIndexCached(paletteRGBA, r, g, b, paletteVersion = -1) {
+  if (!paletteRGBA || paletteVersion < 0) {
+    return findNearestPaletteIndex(paletteRGBA, r, g, b);
+  }
+  if (_palCacheRef !== paletteRGBA || _palCacheVersion !== paletteVersion) {
+    _palLookupCache.clear();
+    _palCacheRef = paletteRGBA;
+    _palCacheVersion = paletteVersion;
+  }
+  const key = ((r & 0xFF) << 16) | ((g & 0xFF) << 8) | (b & 0xFF);
+  const hit = _palLookupCache.get(key);
+  if (hit !== undefined) return hit;
+  const idx = findNearestPaletteIndex(paletteRGBA, r, g, b);
+  if (_palLookupCache.size >= 512) {
+    _palLookupCache.delete(_palLookupCache.keys().next().value);
+  }
+  _palLookupCache.set(key, idx);
+  return idx;
+}
+
 /**
  * Draw ASCII text onto a surface buffer in linear memory.
  * `colorRef` is a Win32 COLORREF (0x00BBGGRR).
@@ -204,17 +228,17 @@ export function drawBitmapText({
 let _scratchCanvas = null;
 let _scratchCtx = null;
 
-function _getFontCtx(minW = 256, minH = 64) {
+function _getFontCtx(minW = 1024, minH = 128) {
   if (!_scratchCtx) {
     if (typeof document !== 'undefined' && typeof document.createElement === 'function') {
       _scratchCanvas = document.createElement('canvas');
     } else if (typeof OffscreenCanvas !== 'undefined') {
-      _scratchCanvas = new OffscreenCanvas(Math.max(256, minW), Math.max(64, minH));
+      _scratchCanvas = new OffscreenCanvas(Math.max(1024, minW), Math.max(128, minH));
     } else {
       return null;
     }
-    _scratchCanvas.width = Math.max(256, minW);
-    _scratchCanvas.height = Math.max(64, minH);
+    _scratchCanvas.width = Math.max(1024, minW);
+    _scratchCanvas.height = Math.max(128, minH);
     _scratchCtx = _scratchCanvas.getContext('2d', { willReadFrequently: true });
   }
   if (_scratchCanvas.width < minW) {
@@ -227,6 +251,7 @@ function _getFontCtx(minW = 256, minH = 64) {
 }
 
 export function buildCssFont(font) {
+  if (font && typeof font === 'object' && font._cssFont) return font._cssFont;
   const px = Math.max(9, Math.min(64, Math.round(font?.pixelSize || 13)));
   const italic = font?.italic ? 'italic ' : '';
   const bold = (font?.weight || 400) >= 600 ? 'bold ' : '';
@@ -242,7 +267,9 @@ export function buildCssFont(font) {
   } else if (rawFace && !low.includes('arial narrow')) {
     family = `"${rawFace.replace(/"/g, '')}", "Arial Narrow", "Liberation Sans Narrow", Arial, sans-serif`;
   }
-  return `${italic}${bold}${px}px ${family}`;
+  const css = `${italic}${bold}${px}px ${family}`;
+  if (font && typeof font === 'object') font._cssFont = css;
+  return css;
 }
 
 const _metricsCache = new Map();
@@ -292,12 +319,15 @@ export function getGdiTextMetrics(font) {
 const _measureCache = new Map();
 const _maskCache = new Map();
 const MAX_MEASURE_CACHE = 2048;
-const MAX_MASK_CACHE = 1024;
+const MAX_MASK_CACHE = 2048;
 
 export function clearGdiFontCaches() {
   _metricsCache.clear();
   _measureCache.clear();
   _maskCache.clear();
+  _palLookupCache.clear();
+  _palCacheRef = null;
+  _palCacheVersion = -1;
 }
 
 export function measureGdiText(font, text) {
@@ -352,6 +382,7 @@ export function drawGdiText({
   text,
   colorRef = 0x00FFFFFF,
   paletteRGBA = null,
+  paletteVersion = -1,
   opaque = false,
   bkColorRef = 0x00000000,
   font = null,
@@ -394,9 +425,17 @@ export function drawGdiText({
   }
 
   const fg = _decodeColorRef(colorRef, paletteRGBA);
-  const bg = _decodeColorRef(bkColorRef, paletteRGBA);
-  const fgIdx = bpp === 8 ? (fg.isPalIdx ? fg.palIdx : (paletteRGBA ? findNearestPaletteIndex(paletteRGBA, fg.r, fg.g, fg.b) : 15)) : 15;
-  const bgIdx = bpp === 8 ? (bg.isPalIdx ? bg.palIdx : (paletteRGBA ? findNearestPaletteIndex(paletteRGBA, bg.r, bg.g, bg.b) : 0)) : 0;
+  const fgIdx = bpp === 8
+    ? (fg.isPalIdx ? fg.palIdx : (paletteRGBA ? findNearestPaletteIndexCached(paletteRGBA, fg.r, fg.g, fg.b, paletteVersion) : 15))
+    : 15;
+  let bg = null;
+  let bgIdx = 0;
+  if (opaque) {
+    bg = _decodeColorRef(bkColorRef, paletteRGBA);
+    bgIdx = bpp === 8
+      ? (bg.isPalIdx ? bg.palIdx : (paletteRGBA ? findNearestPaletteIndexCached(paletteRGBA, bg.r, bg.g, bg.b, paletteVersion) : 0))
+      : 0;
+  }
 
   const clipL = clipRect ? Math.max(0, clipRect.left | 0) : 0;
   const clipT = clipRect ? Math.max(0, clipRect.top | 0) : 0;
