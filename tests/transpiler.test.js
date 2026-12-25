@@ -2131,4 +2131,77 @@ test('buildPrecompiledBundles monolith mode produces 1 disjoint SWPK region prep
   assert.equal(session.jitEngine.stats.precompiledInstantiations, 1);
 });
 
+test('WasmJitEngine evicts failed precompiled regions so fallback JIT is cached', async () => {
+  const { WasmJitEngine } = await import('../src/jit_engine.js');
+  const codeAddr = 0x00401000;
+  // mov eax, 123; ret
+  const code = new Uint8Array([0xB8, 0x7B, 0x00, 0x00, 0x00, 0xC3]);
+  const badWasm = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0xFF]);
+  const bundle = serializePrecompiledBundle([
+    {
+      entryVa: codeAddr,
+      blockDirAddr: 0x01000000,
+      blockCount: 1,
+      insnCount: 2,
+      blockStartVas: [codeAddr],
+      wasmBytes: badWasm,
+    },
+  ]);
 
+  const setup = () => {
+    const memory = new WebAssembly.Memory({ initial: 1024, maximum: 1024 });
+    const u8 = new Uint8Array(memory.buffer);
+    const dv = new DataView(memory.buffer);
+    u8.set(code, codeAddr);
+    const fakePe = {
+      imageBase: 0x400000,
+      entryPointVa: codeAddr,
+      sizeOfImage: 0x10000,
+      sections: [
+        { name: '.text', va: codeAddr, virtualAddress: 0x1000, virtualSize: 0x1000, rawSize: 0x1000, isExecutable: true, isWritable: false },
+      ],
+      imports: [],
+      importsByIatVa: new Map(),
+      importsByThunkVa: new Map(),
+    };
+    const rt = new Win32Runtime({ memory, pe: fakePe, traceEnabled: false });
+    const jit = new WasmJitEngine({ pe: fakePe, memory, runtime: rt, maxRegionBlocks: 32 });
+    jit.loadPrecompiledBundle(bundle);
+    const run = () => {
+      const sp = 0x003F0000;
+      dv.setUint32(sp, ENTRY_RET_VA, true);
+      dv.setUint32(CPU_STATE_ADDR + CPU_OFF.ESP, sp, true);
+      dv.setUint32(CPU_STATE_ADDR + CPU_OFF.EIP, codeAddr, true);
+      dv.setUint32(CPU_STATE_ADDR + CPU_OFF.EAX, 0, true);
+      dv.setUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, CPU_STATUS.RUNNING, true);
+      const st = jit.runSlice(100);
+      assert.equal(st, CPU_STATUS.HALTED);
+      return dv.getUint32(CPU_STATE_ADDR + CPU_OFF.EAX, true);
+    };
+    return { jit, run };
+  };
+
+  // Case 1: direct runSlice without preparePrecompiledRegions
+  const direct = setup();
+  assert.equal(direct.run(), 123);
+  assert.equal(direct.jit.stats.compileErrors, 1);
+  assert.equal(direct.jit.stats.compiledRegions, 1);
+  assert.equal(direct.jit.precompiledRegions[0].failed, true);
+  assert.equal(direct.run(), 123);
+  assert.equal(direct.jit.stats.compileErrors, 1);
+  assert.equal(direct.jit.stats.compiledRegions, 1);
+  direct.jit.reset();
+  assert.equal(direct.jit.blockToRegion.has(codeAddr), false);
+
+  // Case 2: preparePrecompiledRegions encounters invalid WASM first
+  const asyncPrep = setup();
+  await asyncPrep.jit.preparePrecompiledRegions({ instantiate: true });
+  assert.equal(asyncPrep.jit.blockToRegion.has(codeAddr), false);
+  assert.equal(asyncPrep.jit.precompiledRegions[0].failed, true);
+  assert.equal(asyncPrep.run(), 123);
+  assert.equal(asyncPrep.jit.stats.compileErrors, 0);
+  assert.equal(asyncPrep.jit.stats.compiledRegions, 1);
+  assert.equal(asyncPrep.run(), 123);
+  assert.equal(asyncPrep.jit.stats.compileErrors, 0);
+  assert.equal(asyncPrep.jit.stats.compiledRegions, 1);
+});

@@ -258,6 +258,22 @@ export class WasmJitEngine {
     return parsed;
   }
 
+  _evictPrecompiledRegion(region) {
+    if (!region) return;
+    region.failed = true;
+    region.wasmBytes = null;
+    region.module = null;
+    region.instance = null;
+    if (region.blockStartVas) {
+      for (let i = 0; i < region.blockStartVas.length; i++) {
+        const va = region.blockStartVas[i] >>> 0;
+        if (this.blockToRegion.get(va) === region) {
+          this.blockToRegion.delete(va);
+        }
+      }
+    }
+  }
+
   /**
    * Asynchronously precompile a small batch of uncompiled AOT SWPK regions off the hot path.
    * Returns true if more regions remain within `maxPrecompile`, false once done.
@@ -325,6 +341,7 @@ export class WasmJitEngine {
             this.stats.precompiledInstantiations++;
           }
         } catch (err) {
+          this._evictPrecompiledRegion(region);
           if (this.runtime.onDebugPrint) {
             this.runtime.onDebugPrint(`[AOT] async prepare failed @ 0x${(region.entryVa >>> 0).toString(16)}: ${err.message}`);
           }
@@ -821,7 +838,7 @@ export class WasmJitEngine {
           continue;
         }
         if (hasDeadline && nowFn() >= deadlineMs) break;
-      } else if (region.precompiled) {
+      } else if (region.precompiled && !region.failed) {
         if (!region.instance) {
           try {
             const mod = region.module || new WebAssembly.Module(region.wasmBytes);
@@ -831,6 +848,7 @@ export class WasmJitEngine {
             this.stats.precompiledInstantiations++;
           } catch (err) {
             this.stats.compileErrors++;
+            this._evictPrecompiledRegion(region);
             if (this.runtime.onDebugPrint) {
               this.runtime.onDebugPrint(`[AOT] instantiate failed @ 0x${(region.entryVa >>> 0).toString(16)}: ${err.message}`);
             }
@@ -946,6 +964,7 @@ export class WasmJitEngine {
     this.regions = [];
     let precompiledWasmBytes = 0;
     for (const r of this.precompiledRegions) {
+      if (r.failed) continue;
       r.id = this.regions.length;
       this.regions.push(r);
       precompiledWasmBytes += r.wasmSizeBytes;
