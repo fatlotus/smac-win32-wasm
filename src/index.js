@@ -125,9 +125,9 @@ export async function createSmacSession(peBytes, options = {}) {
 
     // Install SMAC PlayMovie hook when caller supplies onPlayMovie and signature matches retail terran.exe
     if (typeof options.onPlayMovie === 'function') {
-      const probeMem = new Uint8Array(transpiled.pe.imageBase + transpiled.pe.sizeOfImage + 0x10000);
-      mapPE32IntoMemory(transpiled.pe, probeMem);
-      if (matchesSmacPlayMovieSignature(transpiled.pe, probeMem)) {
+      const memU8 = new Uint8Array(memory.buffer);
+      mapPE32IntoMemory(transpiled.pe, memU8);
+      if (matchesSmacPlayMovieSignature(transpiled.pe, memU8)) {
         hooks.set(SMAC_PLAY_MOVIE_VA, createPlayMovieHook(options.onPlayMovie));
         for (const sentinel of SMAC_MOVIE_SENTINEL_FILES) {
           if (!runtime.vfs.has(runtime.normalizeVfsName(sentinel))) {

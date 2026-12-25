@@ -1951,3 +1951,184 @@ test('x86 decoder, WASM codegen, and interpreter agree on BT/BTS/BTR/BTC memory 
   assert.equal(wasmRes.mem[19], 0x10);
 });
 
+test('Native in-WASM FILD/FISTP m64int, FNINIT, SAHF, and LAHF match reference semantics with zero JS fallbacks', async () => {
+  const { WasmJitEngine } = await import('../src/jit_engine.js');
+  const dataAddr = 0x00500000;
+  const codeAddr = 0x00401000;
+
+  // Test FILD m64int [dataAddr]; FISTP m64int [dataAddr+8]; FNINIT; LAHF; modify EAX; SAHF; RET
+  const code = new Uint8Array([
+    0xDF, 0x2D, 0x00, 0x00, 0x50, 0x00, // fild qword ptr [0x00500000]
+    0xDF, 0x3D, 0x08, 0x00, 0x50, 0x00, // fistp qword ptr [0x00500008]
+    0xDB, 0xE3,                         // fninit
+    0x9F,                               // lahf
+    0xB4, 0xC5,                         // mov ah, 0xC5 (SF=1, ZF=1, PF=1, CF=1)
+    0x9E,                               // sahf
+    0xC3,                               // ret
+  ]);
+
+  const runCase = async (useWasm) => {
+    const memory = new WebAssembly.Memory({ initial: 1024, maximum: 1024 });
+    const u8 = new Uint8Array(memory.buffer);
+    const dv = new DataView(memory.buffer);
+    initFpu(memory);
+    // Dirty FPU state before FNINIT check
+    dv.setUint32(FPU_STATE_ADDR + FPU_OFF.TOP, 3, true);
+    dv.setUint32(FPU_STATE_ADDR + FPU_OFF.SW, 0x1900, true);
+    dv.setUint32(FPU_STATE_ADDR + FPU_OFF.CW, 0x0C7F, true);
+    dv.setUint32(FPU_STATE_ADDR + FPU_OFF.TW, 0x0000, true);
+    dv.setBigInt64(dataAddr, -123456789012n, true);
+    dv.setBigInt64(dataAddr + 8, 0n, true);
+
+    u8.set(code, codeAddr);
+    const sp = 0x003F0000;
+    dv.setUint32(sp, ENTRY_RET_VA, true);
+    dv.setUint32(CPU_STATE_ADDR + CPU_OFF.ESP, sp, true);
+    dv.setUint32(CPU_STATE_ADDR + CPU_OFF.EIP, codeAddr, true);
+    dv.setUint32(CPU_STATE_ADDR + CPU_OFF.EAX, 0x11220033, true);
+    dv.setUint32(CPU_STATE_ADDR + CPU_OFF.EFLAGS, 0x00000241, true); // ZF=1, CF=1
+    dv.setUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, CPU_STATUS.RUNNING, true);
+
+    let x87Calls = 0;
+    let interpCalls = 0;
+    if (useWasm) {
+      const fakePe = {
+        imageBase: 0x400000,
+        entryPointVa: codeAddr,
+        sizeOfImage: 0x10000,
+        sections: [{ name: '.text', va: 0x401000, virtualAddress: 0x1000, virtualSize: 0x1000, rawSize: 0x1000, isExecutable: true, isWritable: false }],
+        imports: [],
+        importsByIatVa: new Map(),
+        importsByThunkVa: new Map(),
+      };
+      const rt = new Win32Runtime({ memory, pe: fakePe, traceEnabled: false });
+      const jit = new WasmJitEngine({ pe: fakePe, memory, runtime: rt, maxRegionBlocks: 32 });
+      const st = jit.runSlice(100);
+      assert.equal(st, CPU_STATUS.HALTED);
+      x87Calls = jit.stats.x87Calls;
+      interpCalls = jit.stats.interpCalls;
+    } else {
+      let cur = codeAddr;
+      for (let i = 0; i < 10 && cur !== ENTRY_RET_VA; i++) {
+        cur = execOneInstruction(memory, cur);
+      }
+    }
+    return {
+      outI64: dv.getBigInt64(dataAddr + 8, true),
+      top: dv.getUint32(FPU_STATE_ADDR + FPU_OFF.TOP, true),
+      sw: dv.getUint32(FPU_STATE_ADDR + FPU_OFF.SW, true),
+      cw: dv.getUint32(FPU_STATE_ADDR + FPU_OFF.CW, true),
+      tw: dv.getUint32(FPU_STATE_ADDR + FPU_OFF.TW, true),
+      eax: dv.getUint32(CPU_STATE_ADDR + CPU_OFF.EAX, true),
+      eflags: dv.getUint32(CPU_STATE_ADDR + CPU_OFF.EFLAGS, true),
+      x87Calls,
+      interpCalls,
+    };
+  };
+
+  const w = await runCase(true);
+  const r = await runCase(false);
+  assert.equal(w.x87Calls, 0);
+  assert.equal(w.interpCalls, 0);
+  assert.equal(w.outI64, -123456789012n);
+  assert.equal(w.outI64, r.outI64);
+  assert.equal(w.top, 0);
+  assert.equal(w.sw, 0);
+  assert.equal(w.cw, 0x037F);
+  assert.equal(w.tw, 0xFFFF);
+  assert.equal(w.eax, r.eax);
+  assert.equal(w.eflags & 0xD5, r.eflags & 0xD5);
+  assert.equal(w.eflags & 0xD5, 0xC5);
+});
+
+test('WasmJitEngine compiles _SELFMOD writable executable sections to WASM with snapshot & write-watch validation', async () => {
+  const { WasmJitEngine } = await import('../src/jit_engine.js');
+  const memory = new WebAssembly.Memory({ initial: 1024, maximum: 1024 });
+  const u8 = new Uint8Array(memory.buffer);
+  const dv = new DataView(memory.buffer);
+  const smBase = 0x00686000;
+  const fakePe = {
+    imageBase: 0x400000,
+    entryPointVa: smBase,
+    sizeOfImage: 0x300000,
+    sections: [
+      { name: '_SELFMOD', va: smBase, virtualAddress: 0x286000, virtualSize: 0x1000, rawSize: 0x1000, isExecutable: true, isWritable: true },
+    ],
+    imports: [],
+    importsByIatVa: new Map(),
+    importsByThunkVa: new Map(),
+  };
+  const rt = new Win32Runtime({ memory, pe: fakePe, traceEnabled: false });
+  const jit = new WasmJitEngine({ pe: fakePe, memory, runtime: rt, maxRegionBlocks: 32 });
+
+  // mov eax, imm32 (0x00000007); ret
+  u8.set([0xB8, 0x07, 0x00, 0x00, 0x00, 0xC3], smBase);
+
+  const runAt = (va) => {
+    const sp = 0x003F0000;
+    dv.setUint32(sp, ENTRY_RET_VA, true);
+    dv.setUint32(CPU_STATE_ADDR + CPU_OFF.ESP, sp, true);
+    dv.setUint32(CPU_STATE_ADDR + CPU_OFF.EIP, va, true);
+    dv.setUint32(CPU_STATE_ADDR + CPU_OFF.STATUS, CPU_STATUS.RUNNING, true);
+    const st = jit.runSlice(100);
+    assert.equal(st, CPU_STATUS.HALTED);
+    return dv.getUint32(CPU_STATE_ADDR + CPU_OFF.EAX, true);
+  };
+
+  assert.equal(runAt(smBase), 7);
+  assert.equal(jit.stats.selfModRegionsCompiled, 1);
+  assert.equal(jit.stats.selfModSteps, 0);
+
+  // Repeat hits cached WASM region
+  assert.equal(runAt(smBase), 7);
+  assert.equal(jit.stats.selfModRegionsCompiled, 1);
+  assert.equal(jit.stats.selfModHits, 2);
+
+  // External patch of imm32 -> 42 triggers snapshot mismatch and recompilation
+  dv.setUint32(smBase + 1, 42, true);
+  assert.equal(runAt(smBase), 42);
+  assert.equal(jit.stats.selfModRegionsCompiled, 2);
+  assert.equal(jit.stats.selfModSteps, 0);
+
+  // In-section self-modification: patch imm32 at 0x68602d from 1 to 99, jump to next block, verify write-watch re-validates
+  // 0x686020: mov dword ptr [0x68602d], 99; jmp +0 (0x68602c); mov eax, 1 (patched to 99!); ret
+  const sm2 = smBase + 0x20;
+  u8.set([
+    0xC7, 0x05, 0x2D, 0x60, 0x68, 0x00, 0x63, 0x00, 0x00, 0x00, // mov dword [0x68602d], 99 (len 10 -> ends 0x68602a)
+    0xEB, 0x00,                                                 // jmp 0x68602c (len 2 -> block boundary triggers G_SELFMOD_WRITTEN exit)
+    0xB8, 0x01, 0x00, 0x00, 0x00,                               // mov eax, 1 (imm at 0x68602d)
+    0xC3,                                                       // ret
+  ], sm2);
+  assert.equal(runAt(sm2), 99);
+  assert.equal(jit.stats.selfModSteps, 0);
+});
+
+test('buildPrecompiledBundles monolith mode produces 1 disjoint SWPK region prepared asynchronously', async () => {
+  const peBytes = loadSample('smac_chiron_ddraw.exe');
+  const { shards, stats } = await buildPrecompiledBundles(peBytes, {
+    monolith: true,
+    skipCallbackScan: false,
+    sweepPrologues: true,
+    validate: true,
+  });
+  assert.equal(shards.length, 1);
+  assert.equal(stats.regionCount, 1);
+  const parsed = parsePrecompiledBundle(shards[0]);
+  assert.equal(parsed.regions.length, 1);
+  const uniqueVas = new Set(parsed.regions[0].blockStartVas);
+  assert.equal(uniqueVas.size, parsed.regions[0].blockStartVas.length, 'Monolith SWPK must have zero duplicate blocks');
+
+  const session = await createSmacSession(peBytes, {
+    useJit: true,
+    precompiledBundles: shards,
+  });
+  await session.jitEngine.preparePrecompiledRegions({ instantiate: true, concurrency: 4 });
+  assert.equal(session.jitEngine.stats.precompiledInstantiations, 1);
+  const st = session.runFrame(500000);
+  assert.ok(st === CPU_STATUS.YIELD_FRAME || st === CPU_STATUS.RUNNING || st === CPU_STATUS.HALTED);
+  assert.ok(session.jitEngine.stats.precompiledHits > 0);
+  assert.equal(session.jitEngine.stats.compiledRegions, 0);
+  assert.equal(session.jitEngine.stats.precompiledInstantiations, 1);
+});
+
+

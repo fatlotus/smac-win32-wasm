@@ -151,6 +151,7 @@ export const OP = {
   i64_extend_i32_u: 0xAD,
   f32_demote_f64: 0xB6,
   f64_convert_i32_s: 0xB7,
+  f64_convert_i64_s: 0xB9,
   f64_promote_f32: 0xBB,
 };
 

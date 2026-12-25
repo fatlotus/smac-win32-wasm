@@ -53,31 +53,65 @@ async function putKv(key, body, contentType = 'application/octet-stream') {
   throw lastErr;
 }
 
+async function getKvJson(key) {
+  const url = `https://api.cloudflare.com/client/v4/accounts/${accountId}/storage/kv/namespaces/${namespaceId}/values/${encodeURIComponent(key)}`;
+  const resp = await fetch(url, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!resp.ok) {
+    const txt = await resp.text();
+    throw new Error(`GET ${key} HTTP ${resp.status}: ${txt.slice(0, 240)}`);
+  }
+  return resp.json();
+}
+
 async function main() {
-  const packsManifest = JSON.parse(fs.readFileSync(path.join(stageDir, 'packs', 'manifest.json'), 'utf8'));
+  const onlyMode = (args.only || '').toLowerCase();
+  const packsManifestPath = path.join(stageDir, 'packs', 'manifest.json');
   const wasmManifest = JSON.parse(fs.readFileSync(path.join(stageDir, 'wasm', 'wasm_manifest.json'), 'utf8'));
   const moviesManifestPath = path.join(stageDir, 'movies', 'movies_manifest.json');
-  const moviesManifest = fs.existsSync(moviesManifestPath)
-    ? JSON.parse(fs.readFileSync(moviesManifestPath, 'utf8'))
-    : { count: 0, totalBytes: 0, movies: [] };
 
-  const combinedManifest = {
-    version: 1,
-    pe: packsManifest.pe,
-    corePacks: packsManifest.corePacks,
-    wasmBundles: wasmManifest.bundles,
-    wasmStats: {
-      regionCount: wasmManifest.regionCount,
-      blockCount: wasmManifest.blockCount,
-      totalGzBytes: wasmManifest.totalGzBytes,
-    },
-    movies: moviesManifest.movies,
-    totalFiles: packsManifest.totalFiles,
-    totalRawBytes: packsManifest.totalRawBytes,
-  };
+  let combinedManifest;
+  let packsManifest = null;
+  let moviesManifest = { count: 0, totalBytes: 0, movies: [] };
+
+  if (onlyMode === 'wasm' && !fs.existsSync(packsManifestPath)) {
+    const existing = await getKvJson('manifest.json');
+    if (!existing?.pe || !Array.isArray(existing?.corePacks)) {
+      throw new Error('Existing KV manifest.json is missing required pe/corePacks fields');
+    }
+    combinedManifest = {
+      ...existing,
+      wasmBundles: wasmManifest.bundles,
+      wasmStats: {
+        regionCount: wasmManifest.regionCount,
+        blockCount: wasmManifest.blockCount,
+        totalGzBytes: wasmManifest.totalGzBytes,
+      },
+    };
+  } else {
+    packsManifest = JSON.parse(fs.readFileSync(packsManifestPath, 'utf8'));
+    moviesManifest = fs.existsSync(moviesManifestPath)
+      ? JSON.parse(fs.readFileSync(moviesManifestPath, 'utf8'))
+      : { count: 0, totalBytes: 0, movies: [] };
+    combinedManifest = {
+      version: 1,
+      pe: packsManifest.pe,
+      corePacks: packsManifest.corePacks,
+      wasmBundles: wasmManifest.bundles,
+      wasmStats: {
+        regionCount: wasmManifest.regionCount,
+        blockCount: wasmManifest.blockCount,
+        totalGzBytes: wasmManifest.totalGzBytes,
+      },
+      movies: moviesManifest.movies,
+      totalFiles: packsManifest.totalFiles,
+      totalRawBytes: packsManifest.totalRawBytes,
+    };
+  }
   fs.writeFileSync(path.join(stageDir, 'manifest.json'), JSON.stringify(combinedManifest, null, 2));
 
-  const onlyMode = (args.only || '').toLowerCase();
   const uploads = [];
   if (onlyMode !== 'wasm') {
     uploads.push({
@@ -85,13 +119,6 @@ async function main() {
       file: path.join(stageDir, 'auth', 'proof_table.json'),
       contentType: 'application/json',
     });
-  }
-  uploads.push({
-    key: 'manifest.json',
-    file: path.join(stageDir, 'manifest.json'),
-    contentType: 'application/json',
-  });
-  if (onlyMode !== 'wasm') {
     uploads.push({
       key: `packs/${packsManifest.pe.file}`,
       file: path.join(stageDir, 'packs', packsManifest.pe.file),
@@ -122,8 +149,14 @@ async function main() {
     }
   }
 
+  const manifestUpload = {
+    key: 'manifest.json',
+    file: path.join(stageDir, 'manifest.json'),
+    contentType: 'application/json',
+  };
+
   let totalBytes = 0;
-  for (const u of uploads) {
+  for (const u of [...uploads, manifestUpload]) {
     const sz = fs.statSync(u.file).size;
     if (sz >= MAX_KV_VALUE_BYTES) {
       throw new Error(`Refusing to upload ${u.key}: ${sz} bytes >= 25 MiB KV limit`);
@@ -131,7 +164,7 @@ async function main() {
     totalBytes += sz;
   }
 
-  console.log(`Uploading ${uploads.length} KV entries (${(totalBytes / 1048576).toFixed(2)} MiB total) to SMAC_ASSETS (${namespaceId})...`);
+  console.log(`Uploading ${uploads.length + 1} KV entries (${(totalBytes / 1048576).toFixed(2)} MiB total) to SMAC_ASSETS (${namespaceId})...`);
   let idx = 0;
   let done = 0;
   async function worker() {
@@ -141,11 +174,14 @@ async function main() {
       await putKv(u.key, bytes, u.contentType);
       done++;
       if (done % 10 === 0 || done === uploads.length || !u.key.startsWith('movies/')) {
-        console.log(`  [${done}/${uploads.length}] ${u.key} (${(bytes.length / 1048576).toFixed(2)} MiB)`);
+        console.log(`  [${done}/${uploads.length + 1}] ${u.key} (${(bytes.length / 1048576).toFixed(2)} MiB)`);
       }
     }
   }
   await Promise.all(Array.from({ length: concurrency }, worker));
+  const manifestBytes = fs.readFileSync(manifestUpload.file);
+  await putKv(manifestUpload.key, manifestBytes, manifestUpload.contentType);
+  console.log(`  [${uploads.length + 1}/${uploads.length + 1}] ${manifestUpload.key} (${(manifestBytes.length / 1048576).toFixed(2)} MiB)`);
   console.log('Upload complete.');
 }
 

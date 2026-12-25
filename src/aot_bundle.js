@@ -117,7 +117,7 @@ export function parsePrecompiledBundle(bytes) {
       blockStartVas[b] = dv.getUint32(off + b * 4, true);
     }
     off += vasBytes;
-    const wasmBytes = u8.slice(off, off + wasmLen);
+    const wasmBytes = u8.subarray(off, off + wasmLen);
     off += wasmLen;
     regions.push({
       entryVa,
@@ -158,7 +158,8 @@ export function scanFunctionPrologues(pe, memU8, { maxPrologues = 4000 } = {}) {
       if (
         (b0 === 0x55 && b1 === 0x8B && b2 === 0xEC) || // push ebp; mov ebp, esp
         (b0 === 0x6A && b1 === 0xFF && b2 === 0x68) || // SEH push -1; push handler
-        (b0 === 0x81 && b1 === 0xEC)                   // sub esp, imm32
+        (b0 === 0x81 && b1 === 0xEC) ||                // sub esp, imm32
+        (b0 === 0x83 && b1 === 0xEC && (prev === 0xCC || prev === 0x90 || prev === 0xC3)) // sub esp, imm8
       ) {
         found.push(va >>> 0);
         if (found.length >= maxPrologues) return found;
@@ -215,9 +216,73 @@ export async function buildPrecompiledBundles(peBytes, options = {}) {
   for (const va of options.seedEntryVas || []) pushCandidate(va);
   pushCandidate(pe.entryPointVa);
   if (options.sweepPrologues) {
-    for (const va of scanFunctionPrologues(pe, scratchMem, { maxPrologues: options.maxPrologues ?? 3000 })) {
+    const defaultMax = options.monolith ? 50000 : 3000;
+    for (const va of scanFunctionPrologues(pe, scratchMem, { maxPrologues: options.maxPrologues ?? defaultMax })) {
       pushCandidate(va);
     }
+  }
+
+  if (options.monolith) {
+    const cfg = recoverCFG(pe, scratchMem, {
+      entryRoots: candidates,
+      maxBlocks: options.maxTotalBlocks ?? 500000,
+      maxDecodedInsns: options.maxDecodedInsns ?? 2500000,
+      skipCallbackScan: options.skipCallbackScan !== false,
+      excludeWritable: true,
+      hookVas,
+    });
+    if (!cfg.blocks.length) {
+      return {
+        shards: [],
+        stats: {
+          shardCount: 0,
+          regionCount: 0,
+          blockCount: 0,
+          insnCount: 0,
+          coveredBlocks: 0,
+          skippedCandidates: 0,
+          totalRawBytes: 0,
+          dirCursorEnd: PRECOMPILED_DIR_ADDR,
+          peSha256Hex: bytesToHex(peSha256),
+        },
+      };
+    }
+    const dirBytes = (Math.max(12, cfg.blocks.length * 12) + 15) & ~15;
+    if (PRECOMPILED_DIR_ADDR + dirBytes > PRECOMPILED_DIR_END) {
+      throw new Error(`Monolith block directory (${dirBytes} bytes) exceeds PRECOMPILED_DIR pool`);
+    }
+    const compiled = compileCFGToWasm(cfg, { blockDirAddr: PRECOMPILED_DIR_ADDR, emitWat: false });
+    if (options.validate && !WebAssembly.validate(compiled.wasmBytes)) {
+      throw new Error('Monolith WASM module failed WebAssembly.validate');
+    }
+    const blockStartVas = new Uint32Array(cfg.blocks.length);
+    for (let i = 0; i < cfg.blocks.length; i++) {
+      blockStartVas[i] = cfg.blocks[i].startVa >>> 0;
+    }
+    const region = {
+      entryVa: pe.entryPointVa >>> 0,
+      blockDirAddr: PRECOMPILED_DIR_ADDR >>> 0,
+      blockCount: cfg.blocks.length,
+      insnCount: cfg.insnCount,
+      blockStartVas,
+      wasmBytes: compiled.wasmBytes,
+    };
+    const dirCursorEnd = (PRECOMPILED_DIR_ADDR + dirBytes) >>> 0;
+    const shard = serializePrecompiledBundle([region], { dirCursorEnd, peSha256 });
+    return {
+      shards: [shard],
+      stats: {
+        shardCount: 1,
+        regionCount: 1,
+        blockCount: cfg.blocks.length,
+        insnCount: cfg.insnCount,
+        coveredBlocks: cfg.blocks.length,
+        skippedCandidates: 0,
+        totalRawBytes: shard.length,
+        dirCursorEnd,
+        peSha256Hex: bytesToHex(peSha256),
+      },
+    };
   }
 
   let dirCursor = PRECOMPILED_DIR_ADDR;

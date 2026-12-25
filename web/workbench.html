@@ -3751,6 +3751,7 @@ const OP = {
   i64_extend_i32_u: 0xAD,
   f32_demote_f64: 0xB6,
   f64_convert_i32_s: 0xB7,
+  f64_convert_i64_s: 0xB9,
   f64_promote_f32: 0xBB,
 };
 
@@ -4105,6 +4106,7 @@ class FuncEmitter {
   memCopy() { this.w.u8(0xFC).u8(0x0A).u8(0x00).u8(0x00); return this; }
   memFill() { this.w.u8(0xFC).u8(0x0B).u8(0x00); return this; }
   truncSatI32S() { this.w.u8(0xFC).u8(0x02); return this; }
+  truncSatI64S() { this.w.u8(0xFC).u8(0x06); return this; }
 
   callIndirect(typeIdx) {
     this.w.u8(OP.call_indirect).uleb(typeIdx).u8(0x00);
@@ -4112,11 +4114,13 @@ class FuncEmitter {
   }
 
   load32(offset = 0) { this.w.u8(OP.i32_load).uleb(2).uleb(offset >>> 0); return this; }
+  load64(offset = 0) { this.w.u8(OP.i64_load).uleb(3).uleb(offset >>> 0); return this; }
   load16u(offset = 0) { this.w.u8(OP.i32_load16_u).uleb(1).uleb(offset >>> 0); return this; }
   load8u(offset = 0) { this.w.u8(OP.i32_load8_u).uleb(0).uleb(offset >>> 0); return this; }
   loadF32(offset = 0) { this.w.u8(OP.f32_load).uleb(2).uleb(offset >>> 0); return this; }
   loadF64(offset = 0) { this.w.u8(OP.f64_load).uleb(3).uleb(offset >>> 0); return this; }
   store32(offset = 0) { this.w.u8(OP.i32_store).uleb(2).uleb(offset >>> 0); return this; }
+  store64(offset = 0) { this.w.u8(OP.i64_store).uleb(3).uleb(offset >>> 0); return this; }
   store16(offset = 0) { this.w.u8(OP.i32_store16).uleb(1).uleb(offset >>> 0); return this; }
   store8(offset = 0) { this.w.u8(OP.i32_store8).uleb(0).uleb(offset >>> 0); return this; }
   storeF32(offset = 0) { this.w.u8(OP.f32_store).uleb(2).uleb(offset >>> 0); return this; }
@@ -4161,6 +4165,20 @@ function compileCFGToWasm(cfg, options = {}) {
   const G_RET_VA2 = mod.addGlobal(VALTYPE.i32, true, 0);
   const G_RET_FN2 = mod.addGlobal(VALTYPE.i32, true, -1);
   const G_RET_BLK2 = mod.addGlobal(VALTYPE.i32, true, 0);
+
+  const smStart = options.selfModRange ? (options.selfModRange.start >>> 0) : 0;
+  const smSpan = options.selfModRange ? (((options.selfModRange.end >>> 0) - smStart) >>> 0) : 0;
+  const hasSelfModWatch = smSpan > 0;
+  const G_SELFMOD_WRITTEN = hasSelfModWatch ? mod.addGlobal(VALTYPE.i32, true, 0) : -1;
+
+  const emitSelfModCheck = (e, sizeBytes) => {
+    if (!hasSelfModWatch) return;
+    e.lget(0).i32(smStart).op(OP.i32_sub).i32(smSpan).op(OP.i32_lt_u);
+    if (sizeBytes > 1) {
+      e.lget(0).i32((sizeBytes - 1 - smStart) | 0).op(OP.i32_add).i32(smSpan).op(OP.i32_lt_u).op(OP.i32_or);
+    }
+    e.if_().i32(1).gset(G_SELFMOD_WRITTEN).end();
+  };
 
   let hasX87 = false;
   for (let bi = 0; bi < cfg.blocks.length && !hasX87; bi++) {
@@ -4217,8 +4235,9 @@ function compileCFGToWasm(cfg, options = {}) {
     e.lget(0).i32(0x100).op(OP.i32_sub)
       .gget(G_MEM_BYTES).i32(0x104).op(OP.i32_sub).op(OP.i32_le_u)
       .if_()
-      .lget(0).lget(1).store32(0)
-      .end();
+      .lget(0).lget(1).store32(0);
+    emitSelfModCheck(e, 4);
+    e.end();
     return mod.addFunction([VALTYPE.i32, VALTYPE.i32], [], [], e.w.toUint8Array());
   })();
 
@@ -4227,8 +4246,9 @@ function compileCFGToWasm(cfg, options = {}) {
     e.lget(0).i32(0x100).op(OP.i32_sub)
       .gget(G_MEM_BYTES).i32(0x102).op(OP.i32_sub).op(OP.i32_le_u)
       .if_()
-      .lget(0).lget(1).store16(0)
-      .end();
+      .lget(0).lget(1).store16(0);
+    emitSelfModCheck(e, 2);
+    e.end();
     return mod.addFunction([VALTYPE.i32, VALTYPE.i32], [], [], e.w.toUint8Array());
   })();
 
@@ -4237,13 +4257,15 @@ function compileCFGToWasm(cfg, options = {}) {
     e.lget(0).i32(0x100).op(OP.i32_sub)
       .gget(G_MEM_BYTES).i32(0x101).op(OP.i32_sub).op(OP.i32_le_u)
       .if_()
-      .lget(0).lget(1).store8(0)
-      .end();
+      .lget(0).lget(1).store8(0);
+    emitSelfModCheck(e, 1);
+    e.end();
     return mod.addFunction([VALTYPE.i32, VALTYPE.i32], [], [], e.w.toUint8Array());
   })();
 
   // --- Conditional native in-WASM x87 FPU helper functions ---
   let fnSafeLoadF32 = -1, fnSafeLoadF64 = -1, fnSafeStoreF32 = -1, fnSafeStoreF64 = -1;
+  let fnSafeLoadI64 = -1, fnSafeStoreI64 = -1, fnFpuRoundI64 = -1;
   let fnFpuGet = -1, fnFpuSet = -1, fnFpuPush = -1, fnFpuPop = -1, fnFpuCmp = -1, fnFpuRoundI32 = -1;
   if (hasX87) {
     fnSafeLoadF32 = (() => {
@@ -4371,6 +4393,51 @@ function compileCFGToWasm(cfg, options = {}) {
         .end()
         .truncSatI32S();
       return mod.addFunction([VALTYPE.f64], [VALTYPE.i32], [[2, VALTYPE.i32]], e.w.toUint8Array());
+    })();
+    fnSafeLoadI64 = (() => {
+      const e = new FuncEmitter();
+      e.lget(0).gget(G_MEM_BYTES).i32(8).op(OP.i32_sub).op(OP.i32_le_u)
+        .if_(VALTYPE.i64)
+        .lget(0).load64(0)
+        .else_()
+        .i64(0)
+        .end();
+      return mod.addFunction([VALTYPE.i32], [VALTYPE.i64], [], e.w.toUint8Array());
+    })();
+    fnSafeStoreI64 = (() => {
+      const e = new FuncEmitter();
+      e.lget(0).i32(0x100).op(OP.i32_sub)
+        .gget(G_MEM_BYTES).i32(0x108).op(OP.i32_sub).op(OP.i32_le_u)
+        .if_()
+        .lget(0).lget(1).store64(0);
+      emitSelfModCheck(e, 8);
+      e.end();
+      return mod.addFunction([VALTYPE.i32, VALTYPE.i64], [], [], e.w.toUint8Array());
+    })();
+    fnFpuRoundI64 = (() => {
+      const e = new FuncEmitter();
+      // param 0: val (f64); local 1: rc (i32), local 2: cw (i32)
+      e.i32(FPU_STATE_ADDR + FPU_OFF.CW).load32(0).ltee(2).op(OP.i32_eqz)
+        .if_(VALTYPE.i32).i32(0x037F).else_().lget(2).end()
+        .i32(10).op(OP.i32_shr_u).i32(3).op(OP.i32_and).lset(1);
+      e.lget(1).op(OP.i32_eqz)
+        .if_(VALTYPE.f64)
+        .lget(0).op(OP.f64_nearest)
+        .else_()
+        .lget(1).i32(1).op(OP.i32_eq)
+        .if_(VALTYPE.f64)
+        .lget(0).op(OP.f64_floor)
+        .else_()
+        .lget(1).i32(2).op(OP.i32_eq)
+        .if_(VALTYPE.f64)
+        .lget(0).op(OP.f64_ceil)
+        .else_()
+        .lget(0).op(OP.f64_trunc)
+        .end()
+        .end()
+        .end()
+        .truncSatI64S();
+      return mod.addFunction([VALTYPE.f64], [VALTYPE.i64], [[2, VALTYPE.i32]], e.w.toUint8Array());
     })();
   }
 
@@ -4879,8 +4946,11 @@ function compileCFGToWasm(cfg, options = {}) {
     e.block(VALTYPE.void); // $exit
     e.loop(VALTYPE.void);  // $dispatch
 
-    // Check $budget <= 0 -> exit
+    // Check $budget <= 0 (or self-modifying write) -> exit
     e.lget(L_BUDGET).i32(0).op(OP.i32_le_s);
+    if (hasSelfModWatch) {
+      e.gget(G_SELFMOD_WRITTEN).op(OP.i32_or);
+    }
     e.if_();
     e.br(1 + 1); // innerDepth=1 (if_), +1 -> $exit
     e.end();
@@ -5163,6 +5233,16 @@ function compileCFGToWasm(cfg, options = {}) {
               e.call(fnFpuPop).call(fnFpuRoundI32).call(fnSafeStore16);
               return true;
             }
+            if (reg === 5) { // FILD m64int
+              emitCalcAddr(insn.ops[0]);
+              e.call(fnSafeLoadI64).op(OP.f64_convert_i64_s).call(fnFpuPush);
+              return true;
+            }
+            if (reg === 7) { // FISTP m64int
+              emitCalcAddr(insn.ops[0]);
+              e.call(fnFpuPop).call(fnFpuRoundI64).call(fnSafeStoreI64);
+              return true;
+            }
             return false;
           }
           return false;
@@ -5228,6 +5308,13 @@ function compileCFGToWasm(cfg, options = {}) {
         if (op1 === 0xDB && modrm === 0xE2) { // FNCLEX
           e.i32(FPU_STATE_ADDR + FPU_OFF.SW)
             .i32(FPU_STATE_ADDR + FPU_OFF.SW).load32(0).i32(0x7F00).op(OP.i32_and).store32(0);
+          return true;
+        }
+        if (op1 === 0xDB && modrm === 0xE3) { // FNINIT
+          e.i32(FPU_STATE_ADDR + FPU_OFF.TOP).i32(0).store32(0);
+          e.i32(FPU_STATE_ADDR + FPU_OFF.SW).i32(0).store32(0);
+          e.i32(FPU_STATE_ADDR + FPU_OFF.CW).i32(0x037F).store32(0);
+          e.i32(FPU_STATE_ADDR + FPU_OFF.TW).i32(0xFFFF).store32(0);
           return true;
         }
         if (op1 === 0xDC && (reg === 0 || reg === 1 || reg === 4 || reg === 5 || reg === 6 || reg === 7)) {
@@ -6055,6 +6142,14 @@ function compileCFGToWasm(cfg, options = {}) {
           e.lget(L_EFLAGS).i32(1).op(OP.i32_or).lset(L_EFLAGS);
         } else if (op === 'CMC') {
           e.lget(L_EFLAGS).i32(1).op(OP.i32_xor).lset(L_EFLAGS);
+        } else if (op === 'SAHF') {
+          e.lget(L_EFLAGS).i32(~0xD5).op(OP.i32_and)
+            .lget(L_EAX).i32(8).op(OP.i32_shr_u).i32(0xD5).op(OP.i32_and)
+            .op(OP.i32_or).lset(L_EFLAGS);
+        } else if (op === 'LAHF') {
+          e.lget(L_EAX).i32(0xFFFF00FF).op(OP.i32_and)
+            .lget(L_EFLAGS).i32(0xD5).op(OP.i32_and).i32(0x02).op(OP.i32_or).i32(8).op(OP.i32_shl)
+            .op(OP.i32_or).lset(L_EAX);
         } else if (op === 'X87') {
           if (!tryEmitNativeX87(insn)) {
             emitFlushCpuToMem();
@@ -6234,6 +6329,7 @@ function compileCFGToWasm(cfg, options = {}) {
     e.i32(-1).gset(G_NEXT_FN);
     e.i32(-1).gset(G_RET_FN);
     e.i32(-1).gset(G_RET_FN2);
+    if (hasSelfModWatch) e.i32(0).gset(G_SELFMOD_WRITTEN);
 
     e.block(VALTYPE.void); // $done
     e.loop(VALTYPE.void);  // $step
@@ -6241,6 +6337,7 @@ function compileCFGToWasm(cfg, options = {}) {
     e.i32(CPU_STATE_ADDR + CPU_OFF.STATUS).load32(0).ltee(6);
     e.i32(CPU_STATUS.RUNNING).op(OP.i32_ne).brIf(1);
     e.lget(5).i32(0).op(OP.i32_le_s).brIf(1);
+    if (hasSelfModWatch) e.gget(G_SELFMOD_WRITTEN).brIf(1);
 
     // Fast-path intra-module predicted target before sentinel/thunk/binary-search checks
     e.gget(G_NEXT_FN).i32(0).op(OP.i32_ge_s).if_();
@@ -10019,8 +10116,15 @@ class WasmJitEngine {
     this.pendingSuperRegions = [];
     this.superRegionsCompiled = 0;
     this.maxSuperRegions = 24;
+    this.coalescedRootKeys = new Set();
+    this._superRegionInFlight = 0;
     this._aotPrecompileCursor = 0;
     this._aotPrecompileInFlight = 0;
+    this.selfModCache = new Map();
+    this.selfModSeenHashes = new Map();
+    this.selfModBlockMap = new Map();
+    this.selfModMaxEntries = 32;
+    this.selfModMaxMutations = 16;
     this.execSections = pe.sections
       .filter((s) => s.isExecutable && Math.max(s.virtualSize, s.rawSize) > 0)
       .map((s) => ({
@@ -10047,6 +10151,8 @@ class WasmJitEngine {
       precompiledInstantiations: 0,
       hookCalls: 0,
       selfModSteps: 0,
+      selfModRegionsCompiled: 0,
+      selfModHits: 0,
       x87Calls: 0,
       interpCalls: 0,
       regionDispatches: 0,
@@ -10055,6 +10161,7 @@ class WasmJitEngine {
     };
 
     const interpCacheArg = { insn: null, u8: null, dv: null };
+    this._interpCacheArg = interpCacheArg;
 
     // Cached imports object shared by all compiled regions
     this.wasmImports = {
@@ -10116,12 +10223,61 @@ class WasmJitEngine {
     return false;
   }
 
-  isWritableExecVa(va) {
+  _getWritableExecSection(va) {
     const v = va >>> 0;
-    for (const s of this.writableExecSections) {
-      if (v >= s.startVa && v < s.endVa) return true;
+    for (let i = 0; i < this.writableExecSections.length; i++) {
+      const s = this.writableExecSections[i];
+      if (v >= s.startVa && v < s.endVa) return s;
     }
-    return false;
+    return null;
+  }
+
+  isWritableExecVa(va) {
+    return this._getWritableExecSection(va) !== null;
+  }
+
+  _hashMemoryRange(startVa, byteLen) {
+    const start = startVa >>> 0;
+    const end = (start + (byteLen >>> 0)) >>> 0;
+    const u8 = this._u8;
+    const u32 = this._u32;
+    let h = 2166136261 >>> 0;
+    if ((start & 3) === 0 && (end & 3) === 0) {
+      const w0 = start >>> 2;
+      const w1 = end >>> 2;
+      for (let i = w0; i < w1; i++) {
+        h = Math.imul(h ^ u32[i], 16777619) >>> 0;
+      }
+      return h;
+    }
+    for (let i = start; i < end; i++) {
+      h = Math.imul(h ^ u8[i], 16777619) >>> 0;
+    }
+    return h;
+  }
+
+  _snapshotMatches(snapStart, snapshot) {
+    const start = snapStart >>> 0;
+    const len = snapshot.length;
+    const u8 = this._u8;
+    if (start + len > u8.length) return false;
+    if ((start & 3) === 0 && (snapshot.byteOffset & 3) === 0) {
+      const wCount = len >>> 2;
+      const u32Mem = this._u32;
+      const w0 = start >>> 2;
+      const u32Snap = new Uint32Array(snapshot.buffer, snapshot.byteOffset, wCount);
+      for (let i = 0; i < wCount; i++) {
+        if (u32Mem[w0 + i] !== u32Snap[i]) return false;
+      }
+      for (let i = wCount << 2; i < len; i++) {
+        if (u8[start + i] !== snapshot[i]) return false;
+      }
+      return true;
+    }
+    for (let i = 0; i < len; i++) {
+      if (u8[start + i] !== snapshot[i]) return false;
+    }
+    return true;
   }
 
   _allocBlockDir(byteSize) {
@@ -10172,7 +10328,7 @@ class WasmJitEngine {
    * Asynchronously precompile a small batch of uncompiled AOT SWPK regions off the hot path.
    * Returns true if more regions remain within `maxPrecompile`, false once done.
    */
-  precompileNextAotBatch(batchSize = 6, maxPrecompile = 400) {
+  precompileNextAotBatch(batchSize = 6, maxPrecompile = Infinity) {
     const limit = Math.min(this.precompiledRegions.length, maxPrecompile);
     if (this._aotPrecompileCursor >= limit) return false;
     if (typeof WebAssembly?.compile !== 'function') return false;
@@ -10197,6 +10353,233 @@ class WasmJitEngine {
     return this._aotPrecompileCursor < limit;
   }
 
+  /**
+   * Asynchronously compile (and optionally instantiate) all loaded SWPK AOT regions
+   * with bounded concurrency to eliminate main-thread stalls during gameplay.
+   */
+  async preparePrecompiledRegions({ instantiate = true, concurrency = 8, maxRegions = Infinity, onProgress = null } = {}) {
+    const limit = Math.min(this.precompiledRegions.length, maxRegions);
+    const total = limit;
+    if (total === 0) return 0;
+    let cursor = 0;
+    let done = 0;
+    const workerCount = Math.max(1, Math.min(concurrency | 0, total));
+    const worker = async () => {
+      while (cursor < limit) {
+        const idx = cursor++;
+        const region = this.precompiledRegions[idx];
+        if (!region) {
+          done++;
+          if (onProgress) onProgress(done, total);
+          continue;
+        }
+        try {
+          if (!region.module && !region.instance && region.wasmBytes) {
+            if (typeof WebAssembly?.compile === 'function') {
+              region.module = await WebAssembly.compile(region.wasmBytes);
+            } else {
+              region.module = new WebAssembly.Module(region.wasmBytes);
+            }
+            region.wasmBytes = null;
+          }
+          if (instantiate && region.module && !region.instance) {
+            if (typeof WebAssembly?.instantiate === 'function') {
+              region.instance = await WebAssembly.instantiate(region.module, this.wasmImports);
+            } else {
+              region.instance = new WebAssembly.Instance(region.module, this.wasmImports);
+            }
+            this.stats.precompiledInstantiations++;
+          }
+        } catch (err) {
+          if (this.runtime.onDebugPrint) {
+            this.runtime.onDebugPrint(`[AOT] async prepare failed @ 0x${(region.entryVa >>> 0).toString(16)}: ${err.message}`);
+          }
+        }
+        done++;
+        if (onProgress) onProgress(done, total);
+      }
+    };
+    await Promise.all(Array.from({ length: workerCount }, worker));
+    return done;
+  }
+
+  compileSelfModRegion(entryVa, sec) {
+    const v = entryVa >>> 0;
+    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    this._syncViews();
+    const cfg = recoverCFG(this.pe, this._u8, {
+      entryRoots: [v],
+      maxBlocks: this.maxRegionBlocks,
+      skipCallbackScan: true,
+      excludeWritable: false,
+      hookVas: this.hookVas,
+    });
+    if (!cfg.blocks.length) return null;
+
+    // Only keep blocks inside writable-executable section range for snapshot validation;
+    // any cross-section call exits cleanly back to runSlice.
+    let minVa = sec.endVa;
+    let maxVa = sec.startVa;
+    const smBlockVas = [];
+    for (let i = 0; i < cfg.blocks.length; i++) {
+      const b = cfg.blocks[i];
+      const bStart = b.startVa >>> 0;
+      const bEnd = b.endVa >>> 0;
+      if (bStart >= sec.startVa && bStart < sec.endVa) {
+        smBlockVas.push(bStart);
+        if (bStart < minVa) minVa = bStart;
+        const clampedEnd = Math.min(sec.endVa, bEnd > bStart ? bEnd : bStart + 16);
+        if (clampedEnd > maxVa) maxVa = clampedEnd;
+      }
+    }
+    if (smBlockVas.length === 0 || maxVa <= minVa) return null;
+
+    const snapStart = minVa >>> 0;
+    const snapLen = ((maxVa >>> 0) - snapStart) >>> 0;
+    const snapshot = this._u8.slice(snapStart, snapStart + snapLen);
+    const dirBytes = Math.max(12, cfg.blocks.length * 12);
+    const blockDirAddr = this._allocBlockDir(dirBytes);
+    const compiled = compileCFGToWasm(cfg, {
+      blockDirAddr,
+      emitWat: false,
+      selfModRange: { start: sec.startVa, end: sec.endVa },
+    });
+
+    let instance;
+    try {
+      const mod = new WebAssembly.Module(compiled.wasmBytes);
+      instance = new WebAssembly.Instance(mod, this.wasmImports);
+    } catch (err) {
+      this.stats.compileErrors++;
+      if (this.runtime.onDebugPrint) {
+        this.runtime.onDebugPrint(`[JIT] _SELFMOD compile failed @ 0x${v.toString(16)}: ${err.message}`);
+      }
+      return null;
+    }
+
+    const secHash = this._hashMemoryRange(sec.startVa, sec.endVa - sec.startVa);
+    const cacheKey = `${sec.startVa}:${v}:${secHash}`;
+    const region = {
+      id: this.regions.length,
+      entryVa: v,
+      blockDirAddr,
+      blockCount: cfg.blocks.length,
+      insnCount: cfg.insnCount,
+      wasmSizeBytes: compiled.wasmBytes.length,
+      instance,
+      precompiled: false,
+      isSelfMod: true,
+      snapshot,
+      snapStart,
+      snapLen,
+      sec,
+      smBlockVas,
+      cacheKey,
+    };
+    this.regions.push(region);
+
+    if (this.selfModCache.size >= this.selfModMaxEntries) {
+      const oldestKey = this.selfModCache.keys().next().value;
+      const old = this.selfModCache.get(oldestKey);
+      this.selfModCache.delete(oldestKey);
+      if (old) {
+        for (let i = 0; i < old.smBlockVas.length; i++) {
+          const bva = old.smBlockVas[i];
+          if (this.selfModBlockMap.get(bva) === old) this.selfModBlockMap.delete(bva);
+        }
+      }
+    }
+    this.selfModCache.set(cacheKey, region);
+    for (let i = 0; i < smBlockVas.length; i++) {
+      this.selfModBlockMap.set(smBlockVas[i], region);
+    }
+
+    const dt = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
+    this.stats.selfModRegionsCompiled++;
+    this.stats.wasmBytesTotal += compiled.wasmBytes.length;
+    this.stats.totalCompileMs += dt;
+    return region;
+  }
+
+  compileSuperRegionAsync(entryVas, maxBlocks = 1536) {
+    if (typeof WebAssembly?.compile !== 'function' || this._superRegionInFlight > 0) return false;
+    const roots = [];
+    const seen = new Set();
+    for (let i = 0; i < entryVas.length && roots.length < 16; i++) {
+      const va = entryVas[i] >>> 0;
+      if (seen.has(va) || this.hookVas.has(va) || !this.isExecutableVa(va) || this.isWritableExecVa(va)) continue;
+      seen.add(va);
+      roots.push(va);
+    }
+    if (!roots.length) return false;
+
+    const rootKey = roots.slice().sort((a, b) => a - b).join(',');
+    if (this.coalescedRootKeys.has(rootKey)) return false;
+    this.coalescedRootKeys.add(rootKey);
+
+    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    this._syncViews();
+    const cfg = recoverCFG(this.pe, this._u8, {
+      entryRoots: roots,
+      maxBlocks,
+      skipCallbackScan: true,
+      excludeWritable: true,
+      hookVas: this.hookVas,
+    });
+    if (!cfg.blocks.length) return false;
+
+    const dirBytes = Math.max(12, cfg.blocks.length * 12);
+    const blockDirAddr = this._allocBlockDir(dirBytes);
+    const compiled = compileCFGToWasm(cfg, { blockDirAddr, emitWat: false });
+    const blockStartVas = cfg.blocks.map((b) => b.startVa >>> 0);
+    const blockCount = cfg.blocks.length;
+    const insnCount = cfg.insnCount;
+    const wasmBytes = compiled.wasmBytes;
+
+    this._superRegionInFlight++;
+    WebAssembly.compile(wasmBytes)
+      .then((mod) => WebAssembly.instantiate(mod, this.wasmImports))
+      .then((instance) => {
+        if (this.superRegionsCompiled >= this.maxSuperRegions) return;
+        const region = {
+          id: this.regions.length,
+          entryVa: roots[0],
+          blockDirAddr,
+          blockCount,
+          insnCount,
+          wasmSizeBytes: wasmBytes.length,
+          instance,
+          precompiled: false,
+          isSuper: true,
+        };
+        this.regions.push(region);
+        for (let i = 0; i < blockStartVas.length; i++) {
+          const startVa = blockStartVas[i];
+          if (!this.hookVas.has(startVa)) {
+            this.blockToRegion.set(startVa, region);
+          }
+        }
+        const dt = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
+        this.superRegionsCompiled++;
+        this.stats.superRegionsCompiled++;
+        this.stats.compiledRegions++;
+        this.stats.compiledBlocks += blockCount;
+        this.stats.compiledInsns += insnCount;
+        this.stats.wasmBytesTotal += wasmBytes.length;
+        this.stats.totalCompileMs += dt;
+      })
+      .catch((err) => {
+        this.stats.compileErrors++;
+        if (this.runtime.onDebugPrint) {
+          this.runtime.onDebugPrint(`[JIT] async super-region failed @ 0x${roots[0].toString(16)}: ${err.message}`);
+        }
+      })
+      .finally(() => {
+        this._superRegionInFlight--;
+      });
+    return true;
+  }
+
   compileSuperRegion(entryVas, maxBlocks = 1536) {
     const roots = [];
     const seen = new Set();
@@ -10207,6 +10590,10 @@ class WasmJitEngine {
       roots.push(va);
     }
     if (!roots.length) return null;
+
+    const rootKey = roots.slice().sort((a, b) => a - b).join(',');
+    if (this.coalescedRootKeys.has(rootKey)) return null;
+    this.coalescedRootKeys.add(rootKey);
 
     const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
     this._syncViews();
@@ -10343,21 +10730,26 @@ class WasmJitEngine {
     let dispatchCount = 0;
 
     while (status === CPU_STATUS.RUNNING && budget > 0) {
-      if (hasDeadline && (dispatchCount & 15) === 0 && dispatchCount > 0 && nowFn() >= deadlineMs) {
+      if (hasDeadline && (dispatchCount & 3) === 0 && dispatchCount > 0 && nowFn() >= deadlineMs) {
         break;
       }
       dispatchCount++;
 
-      // Drain queued hot-edge super-region compilation when we have headroom
+      // Drain queued hot-edge super-region compilation off-thread when using deadlines, or sync otherwise
       if (
         this.pendingSuperRegions.length > 0 &&
-        this.superRegionsCompiled < this.maxSuperRegions &&
-        (!hasDeadline || (deadlineMs - nowFn()) > 5)
+        this.superRegionsCompiled < this.maxSuperRegions
       ) {
-        const roots = this.pendingSuperRegions.shift();
-        this.compileSuperRegion(roots);
-        this._syncViews();
-        if (hasDeadline && nowFn() >= deadlineMs) break;
+        if (hasDeadline) {
+          if (this._superRegionInFlight === 0) {
+            const roots = this.pendingSuperRegions.shift();
+            this.compileSuperRegionAsync(roots);
+          }
+        } else {
+          const roots = this.pendingSuperRegions.shift();
+          this.compileSuperRegion(roots);
+          this._syncViews();
+        }
       }
 
       const eip = this._u32[iEip];
@@ -10397,13 +10789,77 @@ class WasmJitEngine {
         continue;
       }
 
-      // Writable executable sections (_SELFMOD) -> execute via interpreter
-      if (this.isWritableExecVa(eip)) {
+      // Writable executable sections (_SELFMOD) -> compile to WASM with snapshot & write-watch,
+      // falling back to deadline-aware interpreter if thrashing (> selfModMaxMutations)
+      const writableSec = this._getWritableExecSection(eip);
+      if (writableSec) {
+        let smRegion = this.selfModBlockMap.get(eip);
+        if (smRegion && !this._snapshotMatches(smRegion.snapStart, smRegion.snapshot)) {
+          smRegion = null;
+        }
+        if (!smRegion) {
+          const secHash = this._hashMemoryRange(writableSec.startVa, writableSec.endVa - writableSec.startVa);
+          let seenSet = this.selfModSeenHashes.get(eip);
+          if (!seenSet) {
+            seenSet = new Set();
+            this.selfModSeenHashes.set(eip, seenSet);
+          }
+          seenSet.add(secHash);
+          if (seenSet.size <= this.selfModMaxMutations) {
+            const cacheKey = `${writableSec.startVa}:${eip}:${secHash}`;
+            const cached = this.selfModCache.get(cacheKey);
+            if (cached && this._snapshotMatches(cached.snapStart, cached.snapshot)) {
+              smRegion = cached;
+              for (let i = 0; i < cached.smBlockVas.length; i++) {
+                this.selfModBlockMap.set(cached.smBlockVas[i], cached);
+              }
+            } else {
+              smRegion = this.compileSelfModRegion(eip, writableSec);
+              this._syncViews();
+            }
+          }
+        }
+        if (smRegion) {
+          this.stats.selfModHits++;
+          this.stats.regionDispatches++;
+          const blocksBefore = this._u32[iBlocks];
+          const stepBudget = hasDeadline && budget > 131072 ? 131072 : budget;
+          status = smRegion.instance.exports.run_slice(stepBudget);
+          this._syncViews();
+          const blocksAfter = this._u32[iBlocks];
+          const consumed = (blocksAfter - blocksBefore) >>> 0;
+          budget -= consumed > 0 ? consumed : 1;
+          if (status === CPU_STATUS.UNMAPPED_EIP) {
+            const nextEip = this._u32[iEip];
+            if (
+              this.isExecutableVa(nextEip) ||
+              this.hooks.has(nextEip) ||
+              nextEip === CALLBACK_RET_VA ||
+              nextEip === ENTRY_RET_VA ||
+              (nextEip >= THUNK_BASE && nextEip < THUNK_END)
+            ) {
+              status = CPU_STATUS.RUNNING;
+              this._u32[iStatus] = CPU_STATUS.RUNNING;
+            } else {
+              return CPU_STATUS.UNMAPPED_EIP;
+            }
+          }
+          continue;
+        }
         let cur = eip;
+        let smSteps = 0;
+        const interpArg = this._interpCacheArg;
         while (status === CPU_STATUS.RUNNING && budget > 0 && this.isWritableExecVa(cur)) {
-          cur = execOneInstruction(this.memory, cur, this.pe.importsByIatVa);
+          if (hasDeadline && (smSteps & 255) === 0 && smSteps > 0 && nowFn() >= deadlineMs) {
+            break;
+          }
+          interpArg.insn = decodeInstruction(this._u8, cur, this.pe.importsByIatVa);
+          interpArg.u8 = this._u8;
+          interpArg.dv = this._dv;
+          cur = execOneInstruction(this.memory, cur, this.pe.importsByIatVa, interpArg);
           this._syncViews();
           this.stats.selfModSteps++;
+          smSteps++;
           budget--;
           status = this._u32[iStatus];
           if (cur === CALLBACK_RET_VA || cur === ENTRY_RET_VA || this.hooks.has(cur) || (cur >= THUNK_BASE && cur < THUNK_END)) {
@@ -10461,7 +10917,7 @@ class WasmJitEngine {
 
       this.stats.regionDispatches++;
       const blocksBefore = this._u32[iBlocks];
-      const stepBudget = hasDeadline && budget > 16000 ? 16000 : budget;
+      const stepBudget = hasDeadline && budget > 131072 ? 131072 : budget;
       status = region.instance.exports.run_slice(stepBudget);
       this._syncViews();
       const blocksAfter = this._u32[iBlocks];
@@ -10488,7 +10944,8 @@ class WasmJitEngine {
               }
               if (hotSet.size < 8) hotSet.add(nextEip >>> 0);
 
-              if (cnt >= 256) {
+              const edgeThreshold = hasDeadline ? 512 : 256;
+              if (cnt >= edgeThreshold) {
                 const clusterIds = new Set([region.id, nextRegion.id]);
                 const rootList = [region.entryVa, nextRegion.entryVa, nextEip >>> 0];
                 for (const va of hotSet) rootList.push(va);
@@ -10516,12 +10973,15 @@ class WasmJitEngine {
                   }
                 }
                 const uniqueRoots = [...new Set(rootList.map((v) => v >>> 0))].slice(0, 16);
-                if (!hasDeadline || (deadlineMs - nowFn()) > 5) {
+                if (hasDeadline) {
+                  if (this._superRegionInFlight === 0) {
+                    this.compileSuperRegionAsync(uniqueRoots);
+                  } else {
+                    this.pendingSuperRegions.push(uniqueRoots);
+                  }
+                } else {
                   this.compileSuperRegion(uniqueRoots);
                   this._syncViews();
-                  if (hasDeadline && nowFn() >= deadlineMs) break;
-                } else {
-                  this.pendingSuperRegions.push(uniqueRoots);
                 }
               }
             }
@@ -10543,11 +11003,15 @@ class WasmJitEngine {
     this.regionHotTargets.clear();
     this.pendingSuperRegions = [];
     this.superRegionsCompiled = 0;
+    this.coalescedRootKeys.clear();
+    this._superRegionInFlight = 0;
     this._aotPrecompileCursor = 0;
+    this.selfModCache.clear();
+    this.selfModSeenHashes.clear();
+    this.selfModBlockMap.clear();
     this.regions = [];
     let precompiledWasmBytes = 0;
     for (const r of this.precompiledRegions) {
-      r.instance = null;
       r.id = this.regions.length;
       this.regions.push(r);
       precompiledWasmBytes += r.wasmSizeBytes;
@@ -10566,9 +11030,11 @@ class WasmJitEngine {
       wasmBytesTotal: precompiledWasmBytes,
       precompiledRegionsLoaded: this.precompiledRegions.length,
       precompiledHits: 0,
-      precompiledInstantiations: 0,
+      precompiledInstantiations: this.precompiledRegions.filter((r) => Boolean(r.instance)).length,
       hookCalls: 0,
       selfModSteps: 0,
+      selfModRegionsCompiled: 0,
+      selfModHits: 0,
       x87Calls: 0,
       interpCalls: 0,
       regionDispatches: 0,
@@ -11151,9 +11617,9 @@ async function createSmacSession(peBytes, options = {}) {
 
     // Install SMAC PlayMovie hook when caller supplies onPlayMovie and signature matches retail terran.exe
     if (typeof options.onPlayMovie === 'function') {
-      const probeMem = new Uint8Array(transpiled.pe.imageBase + transpiled.pe.sizeOfImage + 0x10000);
-      mapPE32IntoMemory(transpiled.pe, probeMem);
-      if (matchesSmacPlayMovieSignature(transpiled.pe, probeMem)) {
+      const memU8 = new Uint8Array(memory.buffer);
+      mapPE32IntoMemory(transpiled.pe, memU8);
+      if (matchesSmacPlayMovieSignature(transpiled.pe, memU8)) {
         hooks.set(SMAC_PLAY_MOVIE_VA, createPlayMovieHook(options.onPlayMovie));
         for (const sentinel of SMAC_MOVIE_SENTINEL_FILES) {
           if (!runtime.vfs.has(runtime.normalizeVfsName(sentinel))) {

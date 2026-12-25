@@ -568,6 +568,18 @@
         presenter.present(session.getMemoryU8(), paletteDirty === Boolean(frame.paletteDirty) ? frame : { ...frame, paletteDirty });
       };
 
+      if (session.jitEngine?.precompiledRegions?.length) {
+        setLoading('Compiling WebAssembly…', 95);
+        await session.jitEngine.preparePrecompiledRegions({
+          instantiate: true,
+          concurrency: 8,
+          onProgress: (done, total) => {
+            const pct = 95 + (done / Math.max(1, total)) * 4;
+            setLoading('Compiling WebAssembly…', pct, `${done} / ${total} module${total === 1 ? '' : 's'}`);
+          },
+        });
+      }
+
       gameActive = true;
       showGame();
       running = true;
@@ -579,7 +591,7 @@
     let aotPumpStarted = false;
     function pumpIdleAot() {
       if (!session?.jitEngine || movieActive) return;
-      const more = session.jitEngine.precompileNextAotBatch(6);
+      const more = session.jitEngine.precompileNextAotBatch(6, Infinity);
       if (!more) return;
       if (typeof requestIdleCallback === 'function') {
         requestIdleCallback(() => pumpIdleAot(), { timeout: 250 });
