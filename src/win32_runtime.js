@@ -111,6 +111,7 @@ export class Win32Runtime {
     this.timers = [];
     this.mmTimers = new Map();
     this.keyState = new Uint8Array(256);
+    this.asyncKeyState = new Uint8Array(256);
     this.mouseX = 160;
     this.mouseY = 100;
     this.cursorShowCount = 0;
@@ -511,6 +512,14 @@ export class Win32Runtime {
     return (parts[parts.length - 1] || cleaned).toLowerCase();
   }
 
+  _setVfsFileResolved(relPath, displayPath, bytes) {
+    const normRel = this.normalizeVfsRel(relPath) || this.normalizeVfsName(displayPath || relPath);
+    const norm = this.normalizeVfsName(normRel || displayPath);
+    const baseName = String(displayPath || relPath || '').split(/[\\/]/).pop() || norm;
+    this._registerVfsParents(normRel, displayPath || normRel);
+    this.vfs.set(norm, { name: baseName, rel: normRel, bytes: new Uint8Array(bytes) });
+  }
+
   setVfsFile(name, bytes) {
     const norm = this.normalizeVfsName(name);
     const rel = this.resolveVfsRel(name) || norm;
@@ -602,7 +611,12 @@ export class Win32Runtime {
       }
     }
     while (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
-    this.setVfsText(filename, lines.join('\r\n') + '\r\n');
+    const targetRel = file?.rel || this.normalizeVfsRel(filename) || this.normalizeVfsName(filename);
+    this._setVfsFileResolved(
+      targetRel,
+      file?.name || filename,
+      new TextEncoder().encode(lines.join('\r\n') + '\r\n'),
+    );
     if (typeof this.onVfsWrite === 'function') {
       const norm = this.normalizeVfsName(filename);
       const v = this.vfs.get(norm);
@@ -650,9 +664,11 @@ export class Win32Runtime {
     const lParam = ((this.mouseY & 0xFFFF) << 16) | (this.mouseX & 0xFFFF);
     if (button === 0) {
       this.keyState[0x01] = down ? 0x80 : 0;
+      this.asyncKeyState[0x01] = down ? 0x80 : 0;
       this.pushMessage(down ? WM.LBUTTONDOWN : WM.LBUTTONUP, down ? 1 : 0, lParam);
     } else if (button === 2) {
       this.keyState[0x02] = down ? 0x80 : 0;
+      this.asyncKeyState[0x02] = down ? 0x80 : 0;
       this.pushMessage(down ? WM.RBUTTONDOWN : WM.RBUTTONUP, down ? 2 : 0, lParam);
     }
   }
@@ -665,10 +681,45 @@ export class Win32Runtime {
     this.pushMessage(WM.MOUSEWHEEL, wParam, lParam);
   }
 
+  _hasPendingKeyDownOrChar() {
+    const q = this.msgQueue;
+    for (let i = 0; i < q.length; i++) {
+      const m = q[i].message;
+      if (m === WM.KEYDOWN || m === WM.CHAR) return true;
+    }
+    return false;
+  }
+
+  syncModifiers(shift, ctrl, alt) {
+    const hasPending = this._hasPendingKeyDownOrChar();
+    const mods = [
+      [0x10, Boolean(shift)],
+      [0x11, Boolean(ctrl)],
+      [0x12, Boolean(alt)],
+    ];
+    for (const [vk, isDown] of mods) {
+      this.asyncKeyState[vk] = isDown ? 0x80 : 0;
+      if (isDown || !hasPending) {
+        this.keyState[vk] = isDown ? 0x80 : 0;
+      }
+    }
+  }
+
+  clearInputState() {
+    this.keyState.fill(0);
+    this.asyncKeyState.fill(0);
+  }
+
   pushKey(vk, down) {
     const idx = vk & 0xFF;
-    this.keyState[idx] = down ? 0x80 : 0;
-    this.pushMessage(down ? WM.KEYDOWN : WM.KEYUP, idx, down ? 1 : (0xC0000001 >>> 0));
+    const isDown = Boolean(down);
+    this.asyncKeyState[idx] = isDown ? 0x80 : 0;
+    if (isDown) {
+      this.keyState[idx] = 0x80;
+    } else if (!this._hasPendingKeyDownOrChar()) {
+      this.keyState[idx] = 0;
+    }
+    this.pushMessage(isDown ? WM.KEYDOWN : WM.KEYUP, idx, isDown ? 1 : (0xC0000001 >>> 0));
   }
 
   tickTimers() {
@@ -1605,7 +1656,7 @@ export class Win32Runtime {
       let dirty = false;
       if (!file) {
         if (creation === 2 || creation === 4 || (access & 0x40000000)) {
-          rt.setVfsFile(resolvedRel || path, new Uint8Array(0));
+          rt._setVfsFileResolved(resolvedRel || rt.normalizeVfsRel(path), path, new Uint8Array(0));
           file = rt.getVfsFile(path);
           if (file) {
             file.name = baseName;
@@ -1811,9 +1862,11 @@ export class Win32Runtime {
       const noFilter = filterMin === 0 && filterMax === 0;
       let msg = null;
       const q = rt.msgQueue;
+      const charOnlyFilter = !noFilter && filterMin === WM.CHAR && filterMax === WM.CHAR;
       let idx = -1;
       for (let i = 0; i < q.length; i++) {
         const m = q[i].message;
+        if (charOnlyFilter && m === WM.KEYDOWN) break;
         if (noFilter || (m >= filterMin && m <= filterMax)) {
           idx = i;
           break;
@@ -1821,6 +1874,10 @@ export class Win32Runtime {
       }
       if (idx >= 0) {
         msg = (remove & 1) ? q.splice(idx, 1)[0] : q[idx];
+        if ((remove & 1) && msg) {
+          if (msg.message === WM.KEYDOWN) rt.keyState[msg.wParam & 0xFF] = 0x80;
+          else if (msg.message === WM.KEYUP) rt.keyState[msg.wParam & 0xFF] = 0;
+        }
       } else if (rt.dirtyPaint && (noFilter || (WM.PAINT >= filterMin && WM.PAINT <= filterMax))) {
         if (remove & 1) rt.dirtyPaint = false;
         msg = { hwnd: rt.primaryHwnd || 0x1001, message: WM.PAINT, wParam: 0, lParam: 0, time: 0, x: rt.mouseX, y: rt.mouseY };
@@ -1862,9 +1919,11 @@ export class Win32Runtime {
       const noFilter = filterMin === 0 && filterMax === 0;
       let msg = null;
       const q = rt.msgQueue;
+      const charOnlyFilter = !noFilter && filterMin === WM.CHAR && filterMax === WM.CHAR;
       let idx = -1;
       for (let i = 0; i < q.length; i++) {
         const m = q[i].message;
+        if (charOnlyFilter && m === WM.KEYDOWN) break;
         if (noFilter || (m >= filterMin && m <= filterMax)) {
           idx = i;
           break;
@@ -1872,6 +1931,8 @@ export class Win32Runtime {
       }
       if (idx >= 0) {
         msg = q.splice(idx, 1)[0];
+        if (msg.message === WM.KEYDOWN) rt.keyState[msg.wParam & 0xFF] = 0x80;
+        else if (msg.message === WM.KEYUP) rt.keyState[msg.wParam & 0xFF] = 0;
       } else if (rt.dirtyPaint && (noFilter || (WM.PAINT >= filterMin && WM.PAINT <= filterMax))) {
         rt.dirtyPaint = false;
         msg = { hwnd: rt.primaryHwnd || 0x1001, message: WM.PAINT, wParam: 0, lParam: 0, time: 0, x: rt.mouseX, y: rt.mouseY };
@@ -2069,7 +2130,7 @@ export class Win32Runtime {
     reg('USER32.dll', 'LoadIconA', (rt) => rt.returnStdcall(2, 0x10002));
     reg('USER32.dll', 'GetAsyncKeyState', (rt) => {
       const vk = rt.readArg(0) & 0xFF;
-      return rt.returnStdcall(1, rt.keyState[vk] ? 0xFFFF8000 : 0);
+      return rt.returnStdcall(1, rt.asyncKeyState[vk] ? 0xFFFF8000 : 0);
     });
     reg('USER32.dll', 'GetKeyState', (rt) => {
       const vk = rt.readArg(0) & 0xFF;
@@ -3139,7 +3200,45 @@ export class Win32Runtime {
     });
     reg('USER32.dll', 'ValidateRect', (rt) => rt.returnStdcall(2, 1));
     reg('USER32.dll', 'ClientToScreen', (rt) => rt.returnStdcall(2, 1));
-    reg('USER32.dll', 'MapVirtualKeyA', (rt) => rt.returnStdcall(2, rt.readArg(0)));
+    const MAPVK_OEM_TO_CHAR = {
+      0xBA: 0x3B, // ';'
+      0xBB: 0x3D, // '='
+      0xBC: 0x2C, // ','
+      0xBD: 0x2D, // '-'
+      0xBE: 0x2E, // '.'
+      0xBF: 0x2F, // '/'
+      0xC0: 0x60, // '`'
+      0xDB: 0x5B, // '['
+      0xDC: 0x5C, // '\\'
+      0xDD: 0x5D, // ']'
+      0xDE: 0x27, // '\''
+      0x6A: 0x2A, // numpad '*'
+      0x6B: 0x2B, // numpad '+'
+      0x6D: 0x2D, // numpad '-'
+      0x6E: 0x2E, // numpad '.'
+      0x6F: 0x2F, // numpad '/'
+    };
+    reg('USER32.dll', 'MapVirtualKeyA', (rt) => {
+      const uCode = rt.readArg(0) >>> 0;
+      const uMapType = rt.readArg(1) >>> 0;
+      if (uMapType === 2) { // MAPVK_VK_TO_CHAR
+        if (
+          (uCode >= 0x30 && uCode <= 0x39) ||
+          (uCode >= 0x41 && uCode <= 0x5A) ||
+          uCode === 0x20 || uCode === 0x0D || uCode === 0x08 || uCode === 0x09 || uCode === 0x1B
+        ) {
+          return rt.returnStdcall(2, uCode);
+        }
+        if (uCode >= 0x60 && uCode <= 0x69) {
+          return rt.returnStdcall(2, 0x30 + (uCode - 0x60));
+        }
+        if (uCode in MAPVK_OEM_TO_CHAR) {
+          return rt.returnStdcall(2, MAPVK_OEM_TO_CHAR[uCode]);
+        }
+        return rt.returnStdcall(2, 0);
+      }
+      return rt.returnStdcall(2, uCode);
+    });
     reg('USER32.dll', 'UnregisterClassA', (rt) => rt.returnStdcall(2, 1));
     reg('USER32.dll', 'EnumThreadWindows', (rt) => rt.returnStdcall(3, 1));
     reg('USER32.dll', 'IsZoomed', (rt) => rt.returnStdcall(1, 0));

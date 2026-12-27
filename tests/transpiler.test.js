@@ -13,14 +13,17 @@ import {
   FPU_STATE_ADDR,
   buildPrecompiledBundles,
   compileCFGToWasm,
+  compressBytes,
   createLocalStorageSaveStore,
   createPlayMovieHook,
   createSmacSession,
   decodeInstruction,
+  decompressBytes,
   drawBitmapText,
   execOneInstruction,
   execX87,
   initFpu,
+  openBrowserSaveStore,
   parsePE32,
   parsePrecompiledBundle,
   recoverCFG,
@@ -2205,3 +2208,331 @@ test('WasmJitEngine evicts failed precompiled regions so fallback JIT is cached'
   assert.equal(asyncPrep.jit.stats.compileErrors, 0);
   assert.equal(asyncPrep.jit.stats.compiledRegions, 1);
 });
+
+test('save_storage compresses saves, decodes legacy base64, and evicts oldest autosaves instead of dropping regular saves', () => {
+  // Round-trip edge cases: empty, small, random incompressible, repetitive 286 KB save-like buffer
+  const empty = new Uint8Array(0);
+  assert.deepEqual(decompressBytes(compressBytes(empty)), empty);
+
+  const small = new Uint8Array([1, 2, 3, 4, 5]);
+  assert.deepEqual(decompressBytes(compressBytes(small)), small);
+
+  const rand = new Uint8Array(4096);
+  let seed = 0x12345678;
+  for (let i = 0; i < rand.length; i++) {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    rand[i] = seed >>> 24;
+  }
+  assert.deepEqual(decompressBytes(compressBytes(rand)), rand);
+
+  const savLike = new Uint8Array(286680);
+  for (let i = 0; i < savLike.length; i++) {
+    if (i % 1024 < 32) savLike[i] = (i * 7 + (i >>> 10)) & 0xFF;
+    else savLike[i] = 0;
+  }
+  const comp = compressBytes(savLike);
+  assert.ok(comp.length < savLike.length / 8, `Expected >=8x compression, got ${comp.length} / ${savLike.length}`);
+  assert.deepEqual(decompressBytes(comp), savLike);
+
+  // Quota eviction test with mock localStorage capped tightly
+  const backing = new Map();
+  let maxChars = Infinity;
+  const totalChars = () => [...backing.entries()].reduce((s, [k, v]) => s + k.length + v.length, 0);
+  const mockStorage = {
+    getItem: (k) => (backing.has(k) ? backing.get(k) : null),
+    setItem: (k, v) => {
+      const sv = String(v);
+      const prev = backing.has(k) ? backing.get(k).length + k.length : 0;
+      const next = totalChars() - prev + k.length + sv.length;
+      if (next > maxChars) {
+        const err = new Error('QuotaExceededError');
+        err.name = 'QuotaExceededError';
+        throw err;
+      }
+      backing.set(k, sv);
+    },
+    removeItem: (k) => backing.delete(k),
+  };
+
+  // Verify backward compatibility with legacy uncompressed base64 entry
+  const legacyBytes = new Uint8Array([0x53, 0x4D, 0x41, 0x43, 0x00, 0x01, 0x02, 0x03]);
+  const legacyB64 = btoa(String.fromCharCode(...legacyBytes));
+  backing.set('smac_saves_v1:saves/legacy.sav', legacyB64);
+  backing.set('smac_saves_v1:__index__', JSON.stringify({ 'saves/legacy.sav': { size: legacyBytes.length, updatedAt: 100 } }));
+
+  const store = createLocalStorageSaveStore(mockStorage);
+  assert.deepEqual(store.loadAll()['saves/legacy.sav'], legacyBytes);
+
+  // Fill storage with 8 incompressible-ish autosaves near quota, then save a regular game
+  const makeChunk = (tag, len) => {
+    const out = new Uint8Array(len);
+    let s = (tag * 2654435761) >>> 0;
+    for (let i = 0; i < len; i++) {
+      s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+      out[i] = s >>> 24;
+    }
+    return out;
+  };
+  for (const n of [1, 2, 3, 4, 5, 10, 20, 30]) {
+    assert.equal(store.saveFile(`saves/auto/alpha centauri autosave ${n}.sav`, makeChunk(n, 2000)), true);
+  }
+  maxChars = totalChars() + 500; // Room for almost nothing extra
+
+  const regularBytes = makeChunk(99, 2400);
+  assert.equal(store.saveFile('saves/deirdre of the gaians, 2101.sav', regularBytes), true);
+  const loaded = store.loadAll();
+  assert.deepEqual(loaded['saves/deirdre of the gaians, 2101.sav'], regularBytes);
+  assert.deepEqual(loaded['saves/legacy.sav'], legacyBytes, 'Must never evict regular saves');
+  assert.ok(store.listSaves().some((s) => s.path === 'saves/deirdre of the gaians, 2101.sav'));
+  assert.ok(store.listSaves().length < 10, 'Should have evicted at least one old autosave');
+
+  // Verify autosave write does NOT evict regular saves when full
+  const fullNow = totalChars();
+  maxChars = fullNow + 10;
+  assert.equal(store.saveFile('saves/auto/alpha centauri autosave 99.sav', makeChunk(123, 5000)), false);
+  assert.deepEqual(store.loadAll()['saves/deirdre of the gaians, 2101.sav'], regularBytes);
+});
+
+test('openBrowserSaveStore uses IndexedDB, migrates legacy localStorage saves, and falls back cleanly', async () => {
+  const createMockIndexedDB = () => {
+    const dbs = new Map();
+    const fireAsync = (fn) => queueMicrotask(fn);
+    return {
+      open(name) {
+        const req = { result: null, error: null, onupgradeneeded: null, onsuccess: null, onerror: null, onblocked: null };
+        fireAsync(() => {
+          let dbState = dbs.get(name);
+          const isNew = !dbState;
+          if (isNew) {
+            dbState = { stores: new Map() };
+            dbs.set(name, dbState);
+          }
+          const db = {
+            objectStoreNames: { contains: (s) => dbState.stores.has(s) },
+            createObjectStore(s) {
+              if (!dbState.stores.has(s)) dbState.stores.set(s, new Map());
+              return {};
+            },
+            transaction(s) {
+              const storeMap = dbState.stores.get(s);
+              const tx = { oncomplete: null, onerror: null, onabort: null };
+              const done = () => fireAsync(() => tx.oncomplete?.());
+              tx.objectStore = () => ({
+                getAll() {
+                  const r = { result: null, onsuccess: null, onerror: null };
+                  fireAsync(() => {
+                    r.result = [...storeMap.values()].map((v) => ({ ...v, bytes: new Uint8Array(v.bytes) }));
+                    r.onsuccess?.();
+                    done();
+                  });
+                  return r;
+                },
+                put(rec) {
+                  storeMap.set(rec.path, { ...rec, bytes: new Uint8Array(rec.bytes) });
+                  done();
+                  return {};
+                },
+                delete(key) {
+                  storeMap.delete(key);
+                  done();
+                  return {};
+                },
+              });
+              return tx;
+            },
+          };
+          req.result = db;
+          if (isNew && req.onupgradeneeded) req.onupgradeneeded();
+          req.onsuccess?.();
+        });
+        return req;
+      },
+    };
+  };
+
+  // Seed legacy localStorage with an autosave, a regular save, and INI
+  const lsMap = new Map();
+  const mockLs = {
+    getItem: (k) => (lsMap.has(k) ? lsMap.get(k) : null),
+    setItem: (k, v) => lsMap.set(k, String(v)),
+    removeItem: (k) => lsMap.delete(k),
+  };
+  const legacyStore = createLocalStorageSaveStore(mockLs);
+  const autoBytes = new Uint8Array([1, 2, 3, 4, 5, 6]);
+  const regBytes = new Uint8Array([9, 8, 7, 6, 5, 4, 3, 2]);
+  const iniBytes = new TextEncoder().encode('[Alpha Centauri]\r\nVideo Mode=1024\r\n');
+  legacyStore.saveFile('saves/auto/alpha centauri autosave 1.sav', autoBytes);
+  legacyStore.saveFile('saves/my regular.sav', regBytes);
+  legacyStore.saveFile('alpha centauri.ini', iniBytes);
+
+  const mockIdb = createMockIndexedDB();
+  const store1 = await openBrowserSaveStore({ indexedDB: mockIdb, localStorage: mockLs });
+  assert.equal(store1.backend, 'indexeddb');
+  assert.deepEqual(store1.loadAll()['saves/my regular.sav'], regBytes);
+  assert.deepEqual(store1.loadAll()['saves/auto/alpha centauri autosave 1.sav'], autoBytes);
+  assert.deepEqual(store1.loadAll()['alpha centauri.ini'], iniBytes);
+  // Migrated .sav keys should be cleared from localStorage to free quota
+  assert.equal(mockLs.getItem('smac_saves_v1:saves/my regular.sav'), null);
+  assert.equal(mockLs.getItem('smac_saves_v1:saves/auto/alpha centauri autosave 1.sav'), null);
+
+  // Save a new large regular save (300 KB) and delete autosave 1
+  const bigSave = new Uint8Array(300 * 1024);
+  bigSave.fill(0x5A);
+  bigSave[0] = 0x42;
+  bigSave[bigSave.length - 1] = 0x99;
+  assert.equal(store1.saveFile('saves/turn 120.sav', bigSave), true);
+  assert.equal(store1.deleteFile('saves/auto/alpha centauri autosave 1.sav'), true);
+  await store1.flush();
+
+  // Reopen in a fresh store instance simulating page reload
+  const store2 = await openBrowserSaveStore({ indexedDB: mockIdb, localStorage: mockLs });
+  assert.equal(store2.backend, 'indexeddb');
+  const reloaded = store2.loadAll();
+  assert.deepEqual(reloaded['saves/my regular.sav'], regBytes);
+  assert.deepEqual(reloaded['saves/turn 120.sav'], bigSave);
+  assert.equal(reloaded['saves/auto/alpha centauri autosave 1.sav'], undefined);
+  assert.equal(store2.listSaves().length, 2);
+
+  // Fallback to localStorage when indexedDB is unavailable
+  const fallback = await openBrowserSaveStore({ indexedDB: undefined, localStorage: mockLs });
+  assert.equal(fallback.backend, 'localStorage');
+});
+
+test('Win32Runtime MapVirtualKeyA returns 0 for non-char keys and preserves fast-tap Ctrl+S modifier state', () => {
+  const fakePe = {
+    imageBase: 0x400000,
+    sizeOfImage: 0x10000,
+    imports: [
+      { dll: 'USER32.dll', canonicalDll: 'USER32.dll', name: 'MapVirtualKeyA', canonicalName: 'MapVirtualKeyA', thunkVa: 0x00010000 },
+      { dll: 'USER32.dll', canonicalDll: 'USER32.dll', name: 'PeekMessageA', canonicalName: 'PeekMessageA', thunkVa: 0x00010004 },
+      { dll: 'USER32.dll', canonicalDll: 'USER32.dll', name: 'GetKeyState', canonicalName: 'GetKeyState', thunkVa: 0x00010008 },
+      { dll: 'USER32.dll', canonicalDll: 'USER32.dll', name: 'GetAsyncKeyState', canonicalName: 'GetAsyncKeyState', thunkVa: 0x0001000C },
+    ],
+  };
+  const memory = new WebAssembly.Memory({ initial: 1024, maximum: 1024 });
+  const rt = new Win32Runtime({ memory, pe: fakePe });
+  const callStd = (thunk, args) => {
+    const esp = 0x003F0000;
+    rt.dv.setUint32(esp, 0x00401000, true);
+    args.forEach((a, idx) => rt.dv.setUint32(esp + 4 + idx * 4, a >>> 0, true));
+    rt.setReg(CPU_OFF.ESP, esp);
+    rt.dispatchThunk(thunk);
+    return rt.getReg(CPU_OFF.EAX);
+  };
+
+  // MAPVK_VK_TO_CHAR (uMapType = 2): non-character keys return 0
+  for (const vk of [0x10, 0x11, 0x12, 0x21, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x70, 0x7B]) {
+    assert.equal(callStd(0x00010000, [vk, 2]), 0, `Expected MapVirtualKeyA(0x${vk.toString(16)}, 2) === 0`);
+  }
+  // Character keys return expected character codes
+  assert.equal(callStd(0x00010000, [0x53, 2]), 0x53); // 'S'
+  assert.equal(callStd(0x00010000, [0x30, 2]), 0x30); // '0'
+  assert.equal(callStd(0x00010000, [0x0D, 2]), 0x0D); // Enter
+  assert.equal(callStd(0x00010000, [0xBC, 2]), 0x2C); // ','
+  assert.equal(callStd(0x00010000, [0x65, 2]), 0x35); // Numpad 5 -> '5'
+
+  // Fast-tap Ctrl+S queued completely before any PeekMessageA runs
+  rt.syncModifiers(false, true, false);
+  rt.pushKey(0x11, true);
+  rt.pushKey(0x53, true);
+  rt.pushMessage(WM.CHAR, 0x13, 1);
+  rt.syncModifiers(false, true, false);
+  rt.pushKey(0x53, false);
+  rt.syncModifiers(false, false, false);
+  rt.pushKey(0x11, false);
+
+  // Live async state reflects physical release, queued GetKeyState still sees Ctrl pressed
+  assert.equal(callStd(0x0001000C, [0x11]), 0);
+  assert.equal(callStd(0x00010008, [0x11]), 0xFFFF8000);
+
+  const lpMsg = rt.alloc(32, 4);
+  const nextMsg = () => {
+    assert.equal(callStd(0x00010004, [lpMsg, 0, 0, 0, 1]), 1);
+    return {
+      msg: rt.dv.getUint32(lpMsg + 4, true),
+      wp: rt.dv.getUint32(lpMsg + 8, true),
+    };
+  };
+
+  assert.deepEqual(nextMsg(), { msg: WM.KEYDOWN, wp: 0x11 });
+  assert.equal(callStd(0x00010008, [0x11]), 0xFFFF8000);
+  // Strict WM_CHAR peek must NOT steal WM_CHAR(0x13) past queued WM_KEYDOWN(0x53)
+  assert.equal(callStd(0x00010004, [lpMsg, 0, WM.CHAR, WM.CHAR, 1]), 0);
+  assert.deepEqual(nextMsg(), { msg: WM.KEYDOWN, wp: 0x53 });
+  assert.equal(callStd(0x00010008, [0x11]), 0xFFFF8000);
+  // Once WM_KEYDOWN(0x53) is dequeued, strict WM_CHAR peek returns WM_CHAR(0x13) with Ctrl still down
+  assert.equal(callStd(0x00010004, [lpMsg, 0, WM.CHAR, WM.CHAR, 1]), 1);
+  assert.equal(rt.dv.getUint32(lpMsg + 4, true), WM.CHAR);
+  assert.equal(rt.dv.getUint32(lpMsg + 8, true), 0x13);
+  assert.equal(callStd(0x00010008, [0x11]), 0xFFFF8000);
+  assert.deepEqual(nextMsg(), { msg: WM.KEYUP, wp: 0x53 });
+  assert.equal(callStd(0x00010008, [0x11]), 0xFFFF8000);
+  assert.deepEqual(nextMsg(), { msg: WM.KEYUP, wp: 0x11 });
+  assert.equal(callStd(0x00010008, [0x11]), 0);
+});
+
+test('Win32Runtime CreateFileA and WritePrivateProfileStringA inside subdirectories do not corrupt vfsDirs or INI rel paths', () => {
+  const writes = [];
+  const fakePe = {
+    imageBase: 0x400000,
+    sizeOfImage: 0x10000,
+    imports: [
+      { dll: 'KERNEL32.dll', canonicalDll: 'KERNEL32.dll', name: 'SetCurrentDirectoryA', canonicalName: 'SetCurrentDirectoryA', thunkVa: 0x00010000 },
+      { dll: 'KERNEL32.dll', canonicalDll: 'KERNEL32.dll', name: 'CreateFileA', canonicalName: 'CreateFileA', thunkVa: 0x00010004 },
+      { dll: 'KERNEL32.dll', canonicalDll: 'KERNEL32.dll', name: 'CloseHandle', canonicalName: 'CloseHandle', thunkVa: 0x00010008 },
+      { dll: 'KERNEL32.dll', canonicalDll: 'KERNEL32.dll', name: 'WritePrivateProfileStringA', canonicalName: 'WritePrivateProfileStringA', thunkVa: 0x0001000C },
+      { dll: 'USER32.dll', canonicalDll: 'USER32.dll', name: 'CreateWindowExA', canonicalName: 'CreateWindowExA', thunkVa: 0x00010010 },
+      { dll: 'USER32.dll', canonicalDll: 'USER32.dll', name: 'DlgDirListA', canonicalName: 'DlgDirListA', thunkVa: 0x00010014 },
+      { dll: 'USER32.dll', canonicalDll: 'USER32.dll', name: 'SendMessageA', canonicalName: 'SendMessageA', thunkVa: 0x00010018 },
+    ],
+  };
+  const memory = new WebAssembly.Memory({ initial: 1024, maximum: 1024 });
+  const rt = new Win32Runtime({
+    memory,
+    pe: fakePe,
+    onVfsWrite: (rel) => writes.push(rel),
+  });
+  const callStd = (thunk, args) => {
+    const esp = 0x003F0000;
+    rt.dv.setUint32(esp, 0x00401000, true);
+    args.forEach((a, idx) => rt.dv.setUint32(esp + 4 + idx * 4, a >>> 0, true));
+    rt.setReg(CPU_OFF.ESP, esp);
+    rt.dispatchThunk(thunk);
+    return rt.getReg(CPU_OFF.EAX);
+  };
+
+  assert.equal(callStd(0x00010000, [rt.allocCString('saves')]), 1);
+
+  // Create relative file inside C:\SMAC\saves -> must NOT register saves/saves dir
+  const hFile = callStd(0x00010004, [rt.allocCString('regular.sav'), 0x40000000, 0, 0, 2, 0x80, 0]);
+  assert.ok(hFile && hFile !== 0xFFFFFFFF);
+  assert.equal(callStd(0x00010008, [hFile]), 1);
+  assert.equal(rt.vfs.get('regular.sav')?.rel, 'saves/regular.sav');
+  assert.equal(rt.vfsDirs.has('saves/saves'), false);
+
+  const hMain = callStd(0x00010010, [0, rt.allocCString('MainWnd'), rt.allocCString('SMAC'), 0, 0, 0, 1024, 768, 0, 0, 0, 0]);
+  const hLB = callStd(0x00010010, [0, rt.allocCString('LISTBOX'), rt.allocCString(''), 0x40000040, 0, 0, 0, 0, hMain, 1, 0, 0]);
+  assert.equal(callStd(0x00010014, [hMain, rt.allocCString('.'), 1, 0, 0x8010]), 1);
+  const count = callStd(0x00010018, [hLB, 0x018B, 0, 0]);
+  const items = [];
+  const txtBuf = rt.alloc(260, 4);
+  for (let i = 0; i < count; i++) {
+    callStd(0x00010018, [hLB, 0x0189, i, txtBuf]);
+    items.push(rt.readCString(txtBuf, 260));
+  }
+  assert.deepEqual(items, ['[..]', '[auto]']);
+
+  // Writing Alpha Centauri.ini while cwd = C:\SMAC\saves keeps root rel path
+  assert.equal(
+    callStd(0x0001000C, [
+      rt.allocCString('Alpha Centauri'),
+      rt.allocCString('Latest Save'),
+      rt.allocCString('C:\\SMAC\\saves\\regular'),
+      rt.allocCString('.\\Alpha Centauri.Ini'),
+    ]),
+    1,
+  );
+  assert.equal(rt.vfs.get('alpha centauri.ini')?.rel, 'alpha centauri.ini');
+  assert.equal(writes[writes.length - 1], 'alpha centauri.ini');
+});
+

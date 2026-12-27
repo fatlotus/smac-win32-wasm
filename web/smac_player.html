@@ -556,9 +556,13 @@
     }
     function syncModifiers(ev) {
       if (!session) return;
-      session.runtime.keyState[0x10] = ev.shiftKey ? 0x80 : 0;
-      session.runtime.keyState[0x11] = ev.ctrlKey ? 0x80 : 0;
-      session.runtime.keyState[0x12] = ev.altKey ? 0x80 : 0;
+      if (typeof session.runtime.syncModifiers === 'function') {
+        session.runtime.syncModifiers(ev.shiftKey, ev.ctrlKey, ev.altKey);
+      } else {
+        session.runtime.keyState[0x10] = ev.shiftKey ? 0x80 : 0;
+        session.runtime.keyState[0x11] = ev.ctrlKey ? 0x80 : 0;
+        session.runtime.keyState[0x12] = ev.altKey ? 0x80 : 0;
+      }
     }
     function isTextInputFocused() {
       const tag = document.activeElement?.tagName;
@@ -590,7 +594,11 @@
     });
     window.addEventListener('blur', () => {
       if (!session) return;
-      session.runtime.keyState.fill(0);
+      if (typeof session.runtime.clearInputState === 'function') {
+        session.runtime.clearInputState();
+      } else {
+        session.runtime.keyState.fill(0);
+      }
     });
     window.addEventListener('beforeunload', (ev) => {
       if (!gameActive) return;

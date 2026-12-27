@@ -234,6 +234,7 @@
       createLocalStorageSaveStore,
       createSmacSession,
       createTouchInputController,
+      openBrowserSaveStore,
     } from '../src/index.js';
     import { computeClientProof } from '../src/auth_protocol.js';
     import { gunzipBytes, unpackFiles } from '../src/asset_pack.js';
@@ -248,7 +249,13 @@
     const touchHoldRing = el('touchHoldRing');
 
     const presenter = new WebGLPresenter(canvas, { preserveDrawingBuffer: false });
-    const saveStore = createLocalStorageSaveStore();
+    let saveStore = createLocalStorageSaveStore();
+    const saveStoreReadyPromise = openBrowserSaveStore()
+      .then((store) => {
+        saveStore = store;
+        return store;
+      })
+      .catch(() => saveStore);
 
     let session = null;
     let running = false;
@@ -498,6 +505,7 @@
 
       await loadFontsFromMap(byBase);
 
+      await saveStoreReadyPromise;
       const savedVfs = saveStore.loadAll();
       const iniContent = `[Alpha Centauri]\nDirectDraw=1\nds3d=0\neax=0\nVideo Mode=1024\nDisableOpeningMovie=${availableMovies.has('opening') ? 0 : 1}\n`;
       let activeIni = savedVfs['alpha centauri.ini'] || iniContent;
@@ -892,9 +900,13 @@
     const resolveVk = (ev) => CODE_TO_VK[ev.code] || ev.keyCode || 0;
     const syncModifiers = (ev) => {
       if (!session) return;
-      session.runtime.keyState[0x10] = ev.shiftKey ? 0x80 : 0;
-      session.runtime.keyState[0x11] = ev.ctrlKey ? 0x80 : 0;
-      session.runtime.keyState[0x12] = ev.altKey ? 0x80 : 0;
+      if (typeof session.runtime.syncModifiers === 'function') {
+        session.runtime.syncModifiers(ev.shiftKey, ev.ctrlKey, ev.altKey);
+      } else {
+        session.runtime.keyState[0x10] = ev.shiftKey ? 0x80 : 0;
+        session.runtime.keyState[0x11] = ev.ctrlKey ? 0x80 : 0;
+        session.runtime.keyState[0x12] = ev.altKey ? 0x80 : 0;
+      }
     };
     window.addEventListener('keydown', (ev) => {
       if (movieActive) {
@@ -929,7 +941,13 @@
     });
     window.addEventListener('blur', () => {
       touchCtrl.cancel();
-      if (session) session.runtime.keyState.fill(0);
+      if (session) {
+        if (typeof session.runtime.clearInputState === 'function') {
+          session.runtime.clearInputState();
+        } else {
+          session.runtime.keyState.fill(0);
+        }
+      }
     });
     window.addEventListener('beforeunload', (ev) => {
       if (!gameActive) return;
@@ -948,6 +966,7 @@
         canvasH: canvas.height,
         jitStats: session?.jitEngine?.stats || null,
         saves: saveStore.listSaves(),
+        saveBackend: saveStore.backend || 'localStorage',
       }),
       skipMovie: () => movieFinishFn?.(),
     };
