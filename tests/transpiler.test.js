@@ -2559,3 +2559,96 @@ test('Win32Runtime CreateFileA and WritePrivateProfileStringA inside subdirector
   assert.equal(writes[writes.length - 1], 'alpha centauri.ini');
 });
 
+test('Win32Runtime CreateDIBSection keeps bmiColors private and never clobbers rt.ddPalette', () => {
+  const fakePe = {
+    imageBase: 0x400000,
+    sizeOfImage: 0x10000,
+    imports: [
+      { dll: 'GDI32.dll', canonicalDll: 'GDI32.dll', name: 'CreateCompatibleDC', canonicalName: 'CreateCompatibleDC', thunkVa: 0x00010000 },
+      { dll: 'GDI32.dll', canonicalDll: 'GDI32.dll', name: 'CreateDIBSection', canonicalName: 'CreateDIBSection', thunkVa: 0x00010004 },
+      { dll: 'GDI32.dll', canonicalDll: 'GDI32.dll', name: 'SelectObject', canonicalName: 'SelectObject', thunkVa: 0x00010008 },
+      { dll: 'GDI32.dll', canonicalDll: 'GDI32.dll', name: 'SetDIBColorTable', canonicalName: 'SetDIBColorTable', thunkVa: 0x0001000C },
+      { dll: 'GDI32.dll', canonicalDll: 'GDI32.dll', name: 'CreatePalette', canonicalName: 'CreatePalette', thunkVa: 0x00010010 },
+    ],
+  };
+  const memory = new WebAssembly.Memory({ initial: 1024, maximum: 1024 });
+  const rt = new Win32Runtime({ memory, pe: fakePe });
+  const callStd = (thunk, args) => {
+    const esp = 0x003F0000;
+    rt.dv.setUint32(esp, 0x00401000, true);
+    args.forEach((a, idx) => rt.dv.setUint32(esp + 4 + idx * 4, a >>> 0, true));
+    rt.setReg(CPU_OFF.ESP, esp);
+    rt.dispatchThunk(thunk);
+    return rt.getReg(CPU_OFF.EAX);
+  };
+
+  rt.ddDisplayWidth = 1024;
+  rt.ddDisplayHeight = 768;
+
+  // Initialize display palette via CreatePalette (entry 0 black, entry 255 white)
+  const logPal = rt.alloc(4 + 256 * 4, 4);
+  rt.dv.setUint16(logPal + 0, 0x0300, true);
+  rt.dv.setUint16(logPal + 2, 256, true);
+  rt.u8[logPal + 4 + 0] = 0; rt.u8[logPal + 4 + 1] = 0; rt.u8[logPal + 4 + 2] = 0;
+  rt.u8[logPal + 4 + 10 * 4 + 0] = 172; rt.u8[logPal + 4 + 10 * 4 + 1] = 129; rt.u8[logPal + 4 + 10 * 4 + 2] = 81;
+  rt.u8[logPal + 4 + 255 * 4 + 0] = 255; rt.u8[logPal + 4 + 255 * 4 + 1] = 255; rt.u8[logPal + 4 + 255 * 4 + 2] = 255;
+  callStd(0x00010010, [logPal]);
+  rt.paletteDirty = false;
+  const palSnapshot = new Uint8Array(rt.ddPalette);
+  const verBefore = rt.paletteVersion;
+
+  // Create a full-screen 1024x768 8-bit DIB with SMAC-style offscreen bmiColors:
+  // index 0 = bright orange-red (247, 66, 0), index 255 = pure blue (0, 0, 255)
+  const bmi = rt.alloc(40 + 256 * 4, 4);
+  rt.dv.setUint32(bmi + 0, 40, true);
+  rt.dv.setInt32(bmi + 4, 1024, true);
+  rt.dv.setInt32(bmi + 8, -768, true);
+  rt.dv.setUint16(bmi + 12, 1, true);
+  rt.dv.setUint16(bmi + 14, 8, true);
+  rt.dv.setUint32(bmi + 32, 256, true);
+  // RGBQUAD layout: B, G, R, Reserved
+  rt.u8[bmi + 40 + 0] = 0; rt.u8[bmi + 40 + 1] = 66; rt.u8[bmi + 40 + 2] = 247;
+  rt.u8[bmi + 40 + 255 * 4 + 0] = 255; rt.u8[bmi + 40 + 255 * 4 + 1] = 0; rt.u8[bmi + 40 + 255 * 4 + 2] = 0;
+  const ppvBits = rt.alloc(4, 4);
+  const hDc = callStd(0x00010000, [0]);
+  const hDib = callStd(0x00010004, [hDc, bmi, 0, ppvBits, 0, 0]);
+  assert.ok(hDib);
+
+  // Display palette must remain untouched and clean
+  assert.deepEqual(rt.ddPalette, palSnapshot);
+  assert.equal(rt.paletteDirty, false);
+  assert.equal(rt.paletteVersion, verBefore);
+
+  // DIB's own color table still carries its embedded bmiColors
+  const dibObj = rt.gdiObjects.get(hDib);
+  assert.deepEqual([...dibObj.paletteRGBA.subarray(0, 4)], [247, 66, 0, 255]);
+  assert.deepEqual([...dibObj.paletteRGBA.subarray(255 * 4, 255 * 4 + 4)], [0, 0, 255, 255]);
+
+  // DIB_PAL_COLORS (iUsage = 1) with biClrUsed = 2 reads 16-bit palette indices from rt.ddPalette
+  const palBmi = rt.alloc(40 + 4, 4);
+  rt.dv.setUint32(palBmi + 0, 40, true);
+  rt.dv.setInt32(palBmi + 4, 1024, true);
+  rt.dv.setInt32(palBmi + 8, -768, true);
+  rt.dv.setUint16(palBmi + 12, 1, true);
+  rt.dv.setUint16(palBmi + 14, 8, true);
+  rt.dv.setUint32(palBmi + 32, 2, true);
+  rt.dv.setUint16(palBmi + 40, 10, true);
+  rt.dv.setUint16(palBmi + 42, 255, true);
+  const hPalDib = callStd(0x00010004, [hDc, palBmi, 1, ppvBits, 0, 0]);
+  const palDibObj = rt.gdiObjects.get(hPalDib);
+  assert.deepEqual([...palDibObj.paletteRGBA.subarray(0, 4)], [172, 129, 81, 255]);
+  assert.deepEqual([...palDibObj.paletteRGBA.subarray(4, 8)], [255, 255, 255, 255]);
+  assert.equal(palDibObj.paletteRGBA[2 * 4 + 3], 255);
+  assert.deepEqual(rt.ddPalette, palSnapshot);
+  assert.equal(rt.paletteDirty, false);
+
+  // Explicit SetDIBColorTable on a full-screen DIB still updates rt.ddPalette and marks it dirty
+  callStd(0x00010008, [hDc, hDib]);
+  const newColors = rt.alloc(4, 4);
+  rt.u8[newColors + 0] = 33; rt.u8[newColors + 1] = 44; rt.u8[newColors + 2] = 55;
+  callStd(0x0001000C, [hDc, 10, 1, newColors]);
+  assert.deepEqual([...rt.ddPalette.subarray(10 * 4, 10 * 4 + 4)], [55, 44, 33, 255]);
+  assert.equal(rt.paletteDirty, true);
+});
+
+

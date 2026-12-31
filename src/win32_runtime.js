@@ -2196,6 +2196,7 @@ export class Win32Runtime {
     });
     reg('GDI32.dll', 'CreateDIBSection', (rt) => {
       const pbmi = rt.readArg(1);
+      const iUsage = rt.readArg(2);
       const ppvBits = rt.readArg(3);
       const w = rt.dv.getInt32(pbmi + 4, true) || 320;
       const hRaw = rt.dv.getInt32(pbmi + 8, true) || 200;
@@ -2208,31 +2209,42 @@ export class Win32Runtime {
       // Re-fetch rt.dv / rt.u8 because rt.alloc() may grow WebAssembly.Memory and detach old views
       if (ppvBits) rt.dv.setUint32(ppvBits, bitsPtr, true);
 
-      // Load embedded BMI palette if present (8-bit DIB)
+      // Load embedded BMI palette into the DIB's private color table (8-bit DIB).
+      // Never mutate the primary display/DirectDraw palette (rt.ddPalette) here:
+      // creating an offscreen DIB in Win32 never changes the hardware/screen palette,
+      // and SMAC allocates 1024x768 offscreen DIBs with arbitrary bmiColors entries.
       let dibPalette = null;
       if (bpp === 8) {
         dibPalette = new Uint8Array(256 * 4);
         const biSize = rt.dv.getUint32(pbmi, true) || 40;
+        const biClrUsed = biSize >= 36 ? rt.dv.getUint32(pbmi + 32, true) : 0;
+        const clrCount = biClrUsed > 0 ? Math.min(256, biClrUsed) : 256;
         const colorsOff = pbmi + biSize;
         const u8 = rt.u8;
-        const isFullScreen = w >= rt.ddDisplayWidth && h >= rt.ddDisplayHeight;
-        for (let i = 0; i < 256; i++) {
-          // RGBQUAD is B, G, R, Reserved
-          const b = u8[colorsOff + i * 4 + 0];
-          const g = u8[colorsOff + i * 4 + 1];
-          const r = u8[colorsOff + i * 4 + 2];
-          dibPalette[i * 4 + 0] = r;
-          dibPalette[i * 4 + 1] = g;
-          dibPalette[i * 4 + 2] = b;
-          dibPalette[i * 4 + 3] = 255;
-          if (isFullScreen && (r || g || b)) {
-            rt.ddPalette[i * 4 + 0] = r;
-            rt.ddPalette[i * 4 + 1] = g;
-            rt.ddPalette[i * 4 + 2] = b;
-            rt.ddPalette[i * 4 + 3] = 255;
+        if (iUsage === 0) {
+          // DIB_RGB_COLORS: RGBQUAD is B, G, R, Reserved
+          for (let i = 0; i < clrCount; i++) {
+            const b = u8[colorsOff + i * 4 + 0];
+            const g = u8[colorsOff + i * 4 + 1];
+            const r = u8[colorsOff + i * 4 + 2];
+            dibPalette[i * 4 + 0] = r;
+            dibPalette[i * 4 + 1] = g;
+            dibPalette[i * 4 + 2] = b;
+            dibPalette[i * 4 + 3] = 255;
+          }
+        } else {
+          // DIB_PAL_COLORS: 16-bit indices into the logical/system palette
+          for (let i = 0; i < clrCount; i++) {
+            const palIdx = (rt.dv.getUint16(colorsOff + i * 2, true) & 0xFF) * 4;
+            dibPalette[i * 4 + 0] = rt.ddPalette[palIdx + 0];
+            dibPalette[i * 4 + 1] = rt.ddPalette[palIdx + 1];
+            dibPalette[i * 4 + 2] = rt.ddPalette[palIdx + 2];
+            dibPalette[i * 4 + 3] = 255;
           }
         }
-        if (isFullScreen) rt.paletteDirty = true;
+        for (let i = clrCount; i < 256; i++) {
+          dibPalette[i * 4 + 3] = 255;
+        }
       }
 
       if (!rt.hasDisplayMode && w >= rt.gdiScreenW && h >= rt.gdiScreenH) {
