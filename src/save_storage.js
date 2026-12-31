@@ -367,14 +367,18 @@ function idbPut(db, storeName, record) {
   });
 }
 
-function idbDelete(db, storeName, key) {
+function idbApplyBatch(db, storeName, batch) {
   return new Promise((resolve, reject) => {
     try {
       const tx = db.transaction(storeName, 'readwrite');
-      tx.objectStore(storeName).delete(key);
+      const store = tx.objectStore(storeName);
+      for (const [key, entry] of batch) {
+        if (entry.op === 'put') store.put(entry.record);
+        else store.delete(key);
+      }
       tx.oncomplete = () => resolve(true);
-      tx.onerror = () => reject(tx.error || new Error('IndexedDB delete failed'));
-      tx.onabort = () => reject(tx.error || new Error('IndexedDB delete aborted'));
+      tx.onerror = () => reject(tx.error || new Error('IndexedDB batch failed'));
+      tx.onabort = () => reject(tx.error || new Error('IndexedDB batch aborted'));
     } catch (err) {
       reject(err);
     }
@@ -407,14 +411,28 @@ export async function openBrowserSaveStore({
   }
 
   const cache = new Map();
-  let pending = Promise.resolve();
-  const enqueue = (fn) => {
-    pending = pending.then(fn, fn).catch((err) => {
-      if (typeof console !== 'undefined' && typeof console.warn === 'function') {
-        console.warn('[save_storage] IndexedDB operation failed:', err);
+  const dirtyOps = new Map();
+  let flushPromise = null;
+  const scheduleFlush = () => {
+    if (flushPromise) return flushPromise;
+    flushPromise = Promise.resolve().then(async () => {
+      try {
+        while (dirtyOps.size > 0) {
+          const batch = [...dirtyOps.entries()];
+          dirtyOps.clear();
+          try {
+            await idbApplyBatch(db, storeName, batch);
+          } catch (err) {
+            if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+              console.warn('[save_storage] IndexedDB operation failed:', err);
+            }
+          }
+        }
+      } finally {
+        flushPromise = null;
       }
     });
-    return pending;
+    return flushPromise;
   };
 
   try {
@@ -492,7 +510,8 @@ export async function openBrowserSaveStore({
     const copy = new Uint8Array(bytes instanceof Uint8Array ? bytes : (bytes || 0));
     const updatedAt = Date.now();
     cache.set(key, { bytes: copy, size: copy.length, updatedAt });
-    enqueue(() => idbPut(db, storeName, { path: key, bytes: copy, size: copy.length, updatedAt }));
+    dirtyOps.set(key, { op: 'put', record: { path: key, bytes: copy, size: copy.length, updatedAt } });
+    scheduleFlush();
     return true;
   };
 
@@ -507,7 +526,8 @@ export async function openBrowserSaveStore({
         // ignore
       }
     }
-    enqueue(() => idbDelete(db, storeName, key));
+    dirtyOps.set(key, { op: 'delete' });
+    scheduleFlush();
     return true;
   };
 
@@ -529,7 +549,7 @@ export async function openBrowserSaveStore({
     return out.sort((a, b) => b.updatedAt - a.updatedAt);
   };
 
-  const flush = () => pending;
+  const flush = () => (dirtyOps.size > 0 ? scheduleFlush() : (flushPromise || Promise.resolve()));
 
   return {
     backend: 'indexeddb',

@@ -114,7 +114,14 @@
   </main>
 
   <script type="module">
-    import { CPU_STATUS, WebGLPresenter, clearGdiFontCaches, createSmacSession } from '../src/index.js';
+    import {
+      CPU_STATUS,
+      WebGLPresenter,
+      clearGdiFontCaches,
+      createLocalStorageSaveStore,
+      createSmacSession,
+      openBrowserSaveStore,
+    } from '../src/index.js';
 
     const el = (id) => document.getElementById(id);
     const canvas = el('glCanvas');
@@ -130,6 +137,13 @@
     window.addEventListener('unhandledrejection', (ev) => logDebug('UNHANDLED: ' + (ev.reason?.message || ev.reason)));
 
     const presenter = new WebGLPresenter(canvas);
+    let saveStore = createLocalStorageSaveStore();
+    const saveStoreReadyPromise = openBrowserSaveStore()
+      .then((store) => {
+        saveStore = store;
+        return store;
+      })
+      .catch(() => saveStore);
 
     let session = null;
     let running = false;
@@ -231,11 +245,37 @@
         },
       };
 
+      await saveStoreReadyPromise;
+      const savedVfs = saveStore.loadAll();
+      let activeIni = savedVfs['alpha centauri.ini'] || iniOverride;
+      if (activeIni instanceof Uint8Array) {
+        activeIni = new TextDecoder().decode(activeIni);
+      }
+      if (typeof activeIni === 'string') {
+        if (/DirectDraw=\d+/i.test(activeIni)) {
+          activeIni = activeIni.replace(/DirectDraw=\d+/i, `DirectDraw=${useDD}`);
+        } else {
+          activeIni += `\nDirectDraw=${useDD}\n`;
+        }
+        if (!/Video Mode=/i.test(activeIni)) {
+          activeIni += `\nVideo Mode=1024\n`;
+        }
+        if (!/DisableOpeningMovie=/i.test(activeIni)) {
+          activeIni += `\nDisableOpeningMovie=1\n`;
+        }
+      }
+      const vfsFiles = {
+        ...savedVfs,
+        'Alpha Centauri.ini': activeIni,
+      };
+
       session = await createSmacSession(exeBytes, {
         useJit: true,
         maxRegionBlocks: 768,
         fsProvider,
-        vfsFiles: { 'Alpha Centauri.ini': iniOverride },
+        vfsFiles,
+        onVfsWrite: (rel, bytes) => saveStore.saveFile(rel, bytes),
+        onVfsDelete: (rel) => saveStore.deleteFile(rel),
         onDebugPrint: logDebug,
         onPresent: (frame, memU8) => {
           lastFrameW = frame.width;

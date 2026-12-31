@@ -1832,13 +1832,16 @@ test('Win32Runtime MoveFileA rotates autosaves and syncs persistence callbacks',
   assert.deepEqual(writes, [{ rel: 'saves/auto/alpha centauri autosave 2.sav', len: 5 }]);
 });
 
-test('Player pages register beforeunload confirmation gated on active gameplay', () => {
+test('Player pages register beforeunload confirmation gated on active gameplay and wire save persistence', () => {
   for (const rel of ['web/index.html', 'web/smac_player.html']) {
     const html = fs.readFileSync(path.join(rootDir, rel), 'utf8');
     assert.match(html, /addEventListener\(['"]beforeunload['"]/, `${rel} should listen for beforeunload`);
     assert.match(html, /if \(!gameActive\) return;/, `${rel} should gate beforeunload on gameActive`);
     assert.match(html, /ev\.preventDefault\(\)/, `${rel} should call ev.preventDefault()`);
     assert.match(html, /ev\.returnValue\s*=\s*['"]['"]/, `${rel} should set ev.returnValue = ''`);
+    assert.match(html, /openBrowserSaveStore\(/, `${rel} should initialize openBrowserSaveStore`);
+    assert.match(html, /onVfsWrite:\s*\(rel,\s*bytes\)\s*=>\s*saveStore\.saveFile\(rel,\s*bytes\)/, `${rel} should wire onVfsWrite`);
+    assert.match(html, /onVfsDelete:\s*\(rel\)\s*=>\s*saveStore\.deleteFile\(rel\)/, `${rel} should wire onVfsDelete`);
   }
 });
 
@@ -2297,7 +2300,9 @@ test('openBrowserSaveStore uses IndexedDB, migrates legacy localStorage saves, a
   const createMockIndexedDB = () => {
     const dbs = new Map();
     const fireAsync = (fn) => queueMicrotask(fn);
+    const stats = { readwriteTx: 0, puts: 0, deletes: 0 };
     return {
+      stats,
       open(name) {
         const req = { result: null, error: null, onupgradeneeded: null, onsuccess: null, onerror: null, onblocked: null };
         fireAsync(() => {
@@ -2313,10 +2318,16 @@ test('openBrowserSaveStore uses IndexedDB, migrates legacy localStorage saves, a
               if (!dbState.stores.has(s)) dbState.stores.set(s, new Map());
               return {};
             },
-            transaction(s) {
+            transaction(s, mode) {
+              if (mode === 'readwrite') stats.readwriteTx++;
               const storeMap = dbState.stores.get(s);
               const tx = { oncomplete: null, onerror: null, onabort: null };
-              const done = () => fireAsync(() => tx.oncomplete?.());
+              let doneScheduled = false;
+              const done = () => {
+                if (doneScheduled) return;
+                doneScheduled = true;
+                fireAsync(() => tx.oncomplete?.());
+              };
               tx.objectStore = () => ({
                 getAll() {
                   const r = { result: null, onsuccess: null, onerror: null };
@@ -2328,11 +2339,13 @@ test('openBrowserSaveStore uses IndexedDB, migrates legacy localStorage saves, a
                   return r;
                 },
                 put(rec) {
+                  stats.puts++;
                   storeMap.set(rec.path, { ...rec, bytes: new Uint8Array(rec.bytes) });
                   done();
                   return {};
                 },
                 delete(key) {
+                  stats.deletes++;
                   storeMap.delete(key);
                   done();
                   return {};
@@ -2375,7 +2388,14 @@ test('openBrowserSaveStore uses IndexedDB, migrates legacy localStorage saves, a
   assert.equal(mockLs.getItem('smac_saves_v1:saves/my regular.sav'), null);
   assert.equal(mockLs.getItem('smac_saves_v1:saves/auto/alpha centauri autosave 1.sav'), null);
 
-  // Save a new large regular save (300 KB) and delete autosave 1
+  // Rapid burst writes (20 consecutive INI updates + a large regular save + delete) must coalesce into 1 tx
+  const txBefore = mockIdb.stats.readwriteTx;
+  const putsBefore = mockIdb.stats.puts;
+  let lastIniBytes = null;
+  for (let i = 0; i < 20; i++) {
+    lastIniBytes = new TextEncoder().encode(`[Alpha Centauri]\r\nVideo Mode=1024\r\nTick=${i}\r\n`);
+    assert.equal(store1.saveFile('alpha centauri.ini', lastIniBytes), true);
+  }
   const bigSave = new Uint8Array(300 * 1024);
   bigSave.fill(0x5A);
   bigSave[0] = 0x42;
@@ -2383,6 +2403,8 @@ test('openBrowserSaveStore uses IndexedDB, migrates legacy localStorage saves, a
   assert.equal(store1.saveFile('saves/turn 120.sav', bigSave), true);
   assert.equal(store1.deleteFile('saves/auto/alpha centauri autosave 1.sav'), true);
   await store1.flush();
+  assert.equal(mockIdb.stats.readwriteTx - txBefore, 1, 'Expected burst writes to coalesce into 1 readwrite transaction');
+  assert.equal(mockIdb.stats.puts - putsBefore, 2, 'Expected 20 INI puts + 1 save put to coalesce into 2 puts');
 
   // Reopen in a fresh store instance simulating page reload
   const store2 = await openBrowserSaveStore({ indexedDB: mockIdb, localStorage: mockLs });
@@ -2390,6 +2412,7 @@ test('openBrowserSaveStore uses IndexedDB, migrates legacy localStorage saves, a
   const reloaded = store2.loadAll();
   assert.deepEqual(reloaded['saves/my regular.sav'], regBytes);
   assert.deepEqual(reloaded['saves/turn 120.sav'], bigSave);
+  assert.deepEqual(reloaded['alpha centauri.ini'], lastIniBytes);
   assert.equal(reloaded['saves/auto/alpha centauri autosave 1.sav'], undefined);
   assert.equal(store2.listSaves().length, 2);
 
